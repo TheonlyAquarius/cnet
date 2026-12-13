@@ -1,0 +1,26 @@
+PASS renamed rooted positive exact
+PASS correspondence is injective and root-preserving
+PASS same direct label negative rejected by exact baseline
+PASS orientation reversal is not silently invariant
+PASS truncated neighborhoods abstain on exactness
+PASS empty evidence gives zero similarity
+PASS ambiguous sense rejected
+PASS unknown relation filter rejected
+PASS missing literal does not become wildcard
+PASS self loop pattern
+PASS pattern oracle: connected
+PASS pattern oracle: disconnected
+PASS pattern oracle: parallel_threshold
+PASS three-hop composition
+PASS both-direction union dedup and symmetry
+PASS built-in relation weight threshold
+PASS same role histogram, different neighbor grouping
+PASS repeatability brain:computer
+PASS explicit bounded search brain:computer
+PASS repeatability eye:camera
+PASS explicit bounded search eye:camera
+PASS repeatability map:territory
+PASS explicit bounded search map:territory
+PASS three distinct top-5 rankings
+PASS original collision reproduced
+PASS 25 checks

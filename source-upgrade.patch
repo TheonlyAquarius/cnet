@@ -1,0 +1,817 @@
+--- a/src/analogy_cmd.cpp
++++ b/src/analogy_cmd.cpp
+@@ -1,5 +1,8 @@
+ #include "analogy_cmd.hpp"
+ #include "graph_cmd.hpp"
++#include "structure.hpp"
++#include <tuple>
++#include <set>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -92,16 +95,14 @@
+     double fan_in = 0.0;
+ };
+ 
+-std::vector<RelStructProfile> compute_all_rel_profiles(const IndexDB& db) {
++std::vector<RelStructProfile> compute_all_rel_profiles(const IndexDB& db,float min_weight) {
+     uint64_t R = db.num_rels();
+     std::vector<RelStructProfile> profs(R);
+     for (uint16_t r = 0; r < R; ++r) {
+         auto span = db.rel_edges(r);
+         profs[r].rel_id = r;
+         profs[r].name = std::string(db.rel_name(r));
+-        profs[r].edges = span.size();
+-        const auto& info = db.rel_info(r);
+-        profs[r].avg_weight = info.edge_count > 0 ? info.weight_sum / static_cast<double>(info.edge_count) : 0.0;
++        double wsum=0;
+ 
+         // Compute unique src/dst & symmetry ratio
+         std::unordered_set<uint32_t> srcs, dsts;
+@@ -109,13 +110,15 @@
+         dsts.reserve(std::min<size_t>(span.size(), 200000));
+         uint64_t sym = 0;
+         for (const auto& e : span) {
++            if(!std::isfinite(e.weight)||e.weight<min_weight)continue;
++            ++profs[r].edges;wsum+=e.weight;
+             srcs.insert(e.src);
+             dsts.insert(e.dst);
+             // Check reverse edge (e.dst -> e.src) with same rel_id
+             uint64_t bit = (r < kMaxMaskRels) ? (1ULL << r) : 0ULL;
+             if (bit == 0 || (db.node_masks(e.dst).out_mask & bit)) {
+                 for (const auto& oe : db.out_edges(e.dst)) {
+-                    if (oe.rel_id == r && oe.target == e.src) {
++                    if (oe.rel_id == r && oe.target == e.src && std::isfinite(oe.weight) && oe.weight>=min_weight) {
+                         ++sym;
+                         break;
+                     }
+@@ -123,9 +126,11 @@
+             }
+         }
+         profs[r].sym_edges = sym;
+-        profs[r].sym_ratio = span.empty() ? 0.0 : static_cast<double>(sym) / static_cast<double>(span.size());
+-        profs[r].fan_out = srcs.empty() ? 0.0 : static_cast<double>(span.size()) / static_cast<double>(srcs.size());
+-        profs[r].fan_in = dsts.empty() ? 0.0 : static_cast<double>(span.size()) / static_cast<double>(dsts.size());
++        auto count=profs[r].edges;
++        profs[r].avg_weight=count?wsum/count:0;
++        profs[r].sym_ratio = count ? static_cast<double>(sym) / count : 0.0;
++        profs[r].fan_out = srcs.empty() ? 0.0 : static_cast<double>(count) / srcs.size();
++        profs[r].fan_in = dsts.empty() ? 0.0 : static_cast<double>(count) / dsts.size();
+     }
+     return profs;
+ }
+@@ -152,7 +157,7 @@
+ }
+ 
+ int run_relation_analogy(const IndexDB& db, const AnalogyOptions& opts, std::ostream& out, const ColorPalette& pal) {
+-    auto profs = compute_all_rel_profiles(db);
++    auto profs = compute_all_rel_profiles(db,opts.min_weight);
+ 
+     // If no target and no custom relation, list structural profiles of all relations
+     if (opts.target.empty() && opts.rules.custom_rels.empty()) {
+@@ -196,6 +201,7 @@
+     // Build pair set for target relation (built-in or custom defined!)
+     std::string target_name = opts.target;
+     if (target_name.empty() && !opts.rules.custom_rels.empty()) {
++        if(opts.rules.custom_rels.size()!=1){std::cerr<<"select a custom relation explicitly\n";return static_cast<int>(ExitCode::Usage);}
+         target_name = opts.rules.custom_rels.begin()->second.name;
+     }
+ 
+@@ -205,49 +211,33 @@
+     std::optional<uint16_t> target_rid = db.find_rel(target_name);
+ 
+     if (const auto* def = opts.rules.find_custom_rel(target_name)) {
+-        // Materialize custom relation pairs (up to 500k pairs for analysis)
+-        uint64_t sym = 0;
+-        double wsum = 0.0;
+-        std::unordered_set<uint32_t> srcs, dsts;
+-        for (const auto& chain : def->alternatives) {
+-            if (chain.steps.empty()) continue;
+-            auto r0 = db.find_rel(chain.steps[0].rel_name);
+-            if (!r0) continue;
+-            for (const auto& e : db.rel_edges(*r0)) {
+-                if (chain.steps.size() == 1) {
+-                    uint32_t u = (chain.steps[0].dir == Direction::In) ? e.dst : e.src;
+-                    uint32_t v = (chain.steps[0].dir == Direction::In) ? e.src : e.dst;
+-                    target_pairs.insert(pack_pair(u, v));
+-                    srcs.insert(u);
+-                    dsts.insert(v);
+-                    wsum += e.weight;
+-                } else if (chain.steps.size() == 2) {
+-                    auto r1 = db.find_rel(chain.steps[1].rel_name);
+-                    if (!r1) continue;
+-                    uint32_t u = (chain.steps[0].dir == Direction::In) ? e.dst : e.src;
+-                    uint32_t mid = (chain.steps[0].dir == Direction::In) ? e.src : e.dst;
+-                    auto adj = (chain.steps[1].dir == Direction::In) ? db.in_edges(mid) : db.out_edges(mid);
+-                    for (const auto& e2 : adj) {
+-                        if (e2.rel_id != *r1 || e2.target == u) continue;
+-                        target_pairs.insert(pack_pair(u, e2.target));
+-                        srcs.insert(u);
+-                        dsts.insert(e2.target);
+-                        wsum += std::min(e.weight, e2.weight);
+-                        if (target_pairs.size() >= 400000) break;
+-                    }
+-                }
+-                if (target_pairs.size() >= 400000) break;
+-            }
+-        }
+-        target_prof.edges = target_pairs.size();
+-        target_prof.sym_ratio = target_pairs.size() > 0 ? static_cast<double>(sym) / target_pairs.size() : 0.0;
+-        target_prof.fan_out = srcs.empty() ? 0.0 : static_cast<double>(target_pairs.size()) / srcs.size();
+-        target_prof.fan_in = dsts.empty() ? 0.0 : static_cast<double>(target_pairs.size()) / dsts.size();
+-        target_prof.avg_weight = target_pairs.size() > 0 ? wsum / target_pairs.size() : 1.0;
++        target_rid.reset(); // custom definition shadows builtin
++        std::map<uint64_t,float> materialized;
++        constexpr size_t pair_budget=400000, work_budget=5000000;
++        size_t work=0;bool capped=false;
++        auto eligible=[&](float w){return std::isfinite(w)&&w>=opts.min_weight;};
++        for(const auto& chain:def->alternatives){
++            if(chain.steps.empty()||chain.steps.size()>8){std::cerr<<"custom relation supports 1..8 steps\n";return static_cast<int>(ExitCode::Usage);}
++            std::vector<uint16_t> ids;for(const auto& step:chain.steps){auto id=db.find_rel(step.rel_name);if(!id){std::cerr<<"unknown or non-builtin composition step: "<<step.rel_name<<"\n";return static_cast<int>(ExitCode::Usage);}ids.push_back(*id);}
++            std::function<void(uint32_t,uint32_t,size_t,float)> walk=[&](uint32_t root,uint32_t node,size_t i,float weight){
++                if(capped||was_interrupted())return;
++                if(i==ids.size()){auto [it,inserted]=materialized.try_emplace(pack_pair(root,node),weight);if(!inserted)it->second=std::max(it->second,weight);if(materialized.size()>pair_budget)capped=true;return;}
++                for(bool out:{true,false}){auto dir=chain.steps[i].dir;if((dir==Direction::Out&&!out)||(dir==Direction::In&&out))continue;for(const auto& e:out?db.out_edges(node):db.in_edges(node)){if(++work>work_budget){capped=true;return;}if(e.rel_id!=ids[i]||!eligible(e.weight))continue;walk(root,e.target,i+1,std::min(weight,e.weight));if(capped||was_interrupted())return;}}
++            };
++            for(const auto& e:db.rel_edges(ids[0])){if(++work>work_budget){capped=true;break;}if(!eligible(e.weight))continue;auto dir=chain.steps[0].dir;if(dir!=Direction::In)walk(e.src,e.dst,1,e.weight);if(dir!=Direction::Out)walk(e.dst,e.src,1,e.weight);if(capped||was_interrupted())break;}
++            if(capped||was_interrupted())break;
++        }
++        if(was_interrupted())return static_cast<int>(ExitCode::Interrupted);
++        if(capped){std::cerr<<"custom relation materialization exceeded explicit budget; no misleading partial statistics emitted\n";return static_cast<int>(ExitCode::Runtime);}
++        std::unordered_set<uint32_t> srcs,dsts;double wsum=0;uint64_t sym=0;
++        for(const auto& [key,w]:materialized){auto u=static_cast<uint32_t>(key>>32),v=static_cast<uint32_t>(key);target_pairs.insert(key);srcs.insert(u);dsts.insert(v);wsum+=w;if(materialized.count(pack_pair(v,u)))++sym;}
++        target_prof.edges=materialized.size();target_prof.sym_edges=sym;
++        if(target_prof.edges){target_prof.sym_ratio=double(sym)/target_prof.edges;target_prof.fan_out=double(target_prof.edges)/srcs.size();target_prof.fan_in=double(target_prof.edges)/dsts.size();target_prof.avg_weight=wsum/target_prof.edges;}
+     } else if (target_rid) {
+         target_prof = profs[*target_rid];
+         target_name = target_prof.name;
+         for (const auto& e : db.rel_edges(*target_rid)) {
++            if(!std::isfinite(e.weight)||e.weight<opts.min_weight)continue;
+             target_pairs.insert(pack_pair(e.src, e.dst));
+         }
+     } else {
+@@ -273,6 +263,7 @@
+         uint64_t dir_ov = 0;
+         uint64_t inv_ov = 0;
+         for (const auto& e : db.rel_edges(p.rel_id)) {
++            if(!std::isfinite(e.weight)||e.weight<opts.min_weight)continue;
+             if (target_pairs.contains(pack_pair(e.src, e.dst))) ++dir_ov;
+             if (target_pairs.contains(pack_pair(e.dst, e.src))) ++inv_ov;
+         }
+@@ -287,25 +278,25 @@
+         double ssim = structural_cosine(target_prof, p);
+ 
+         double score = std::max(j_dir, j_inv) * 3.0 + std::max(oc_dir, oc_inv) * 1.5 + ssim * 0.5;
+-        std::string kind = "ANALOGOUS";
++        std::string kind = "PROFILE_SIMILARITY";
+         if (j_dir > 0.1 || oc_dir > 0.25) {
+-            kind = (oc_dir > 0.5 && p.edges < target_pairs.size()) ? "SUB_RELATION" : "DIRECT_OVERLAP";
++            kind = (oc_dir > 0.5 && p.edges < target_pairs.size()) ? "HIGH_DIRECT_OVERLAP" : "DIRECT_OVERLAP";
+         } else if (j_inv > 0.05 || oc_inv > 0.15) {
+-            kind = "CONVERSE_ISOMORPH";
++            kind = "REVERSED_OVERLAP";
+         }
+ 
+         rows.push_back(MatchRow{p.name, p.edges, dir_ov, inv_ov, j_dir, j_inv, ssim, score, kind});
+     }
+ 
+     std::sort(rows.begin(), rows.end(), [](const MatchRow& a, const MatchRow& b) {
+-        return a.score > b.score;
++        return a.score != b.score ? a.score > b.score : a.name < b.name;
+     });
+     if (opts.limit > 0 && static_cast<int>(rows.size()) > opts.limit) {
+         rows.resize(opts.limit);
+     }
+ 
+     if (opts.format == OutputFormat::Json) {
+-        out << "{\n  \"target\": \"" << json_escape(target_name) << "\",\n  \"matches\": [\n";
++        out << "{\n  \"target\": \"" << json_escape(target_name) << "\",\n  \"target_edges\":"<<target_prof.edges<<",\"target_symmetry\":"<<target_prof.sym_ratio<<",\"target_avg_weight\":"<<target_prof.avg_weight<<",\n  \"matches\": [\n";
+         for (size_t i = 0; i < rows.size(); ++i) {
+             const auto& r = rows[i];
+             out << "    {\"relation\":\"" << json_escape(r.name)
+@@ -329,7 +320,7 @@
+                 << "\t" << r.struct_sim << "\n";
+         }
+     } else {
+-        out << pal.bold_cyan << "Relation isomorphism & analogy for: " << target_name << pal.reset
++        out << pal.bold_cyan << "Relation overlap & profile similarity for: " << target_name << pal.reset
+             << " (" << target_pairs.size() << " edges, sym=" << std::fixed << std::setprecision(2)
+             << target_prof.sym_ratio << ", fan_out=" << target_prof.fan_out << ")\n\n";
+         out << std::left << std::setw(24) << "RELATION"
+@@ -351,167 +342,99 @@
+     return static_cast<int>(ExitCode::Ok);
+ }
+ 
+-int run_pair_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette& pal) {
+-    size_t sep = opts.target.find(':');
+-    std::string a_raw = trim(std::string_view(opts.target).substr(0, sep));
+-    std::string b_raw = trim(std::string_view(opts.target).substr(sep + 1));
+-    std::string a_uri = normalize_concept(a_raw, gcfg.lang);
+-    std::string b_uri = normalize_concept(b_raw, gcfg.lang);
+-
+-    auto a_ids = db.find_nodes_matching(a_uri, opts.include_senses);
+-    auto b_ids = db.find_nodes_matching(b_uri, opts.include_senses);
+-    if (a_ids.empty() || b_ids.empty()) {
+-        std::cerr << "cnet analogy: concept pair not found in index (" << a_uri << ", " << b_uri << ")\n";
+-        return static_cast<int>(ExitCode::NoResult);
+-    }
+-
+-    std::unordered_set<uint32_t> b_set(b_ids.begin(), b_ids.end());
+-    struct SigStep {
+-        uint16_t rel_id;
+-        bool outgoing; // true: A -> B, false: B -> A
+-        float weight;
++int run_pair_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette&) {
++    using namespace structure;
++    using Pair = std::pair<uint32_t,uint32_t>;
++    auto resolve = [&](const std::string& raw)->std::optional<Pair> {
++        auto sep=raw.find(':');
++        if(sep==std::string::npos || sep==0 || sep+1==raw.size() || raw.find(':',sep+1)!=std::string::npos){std::cerr<<"expected A:B\n";return {};}
++        auto one=[&](std::string_view x)->std::optional<uint32_t>{
++            auto uri=normalize_concept(x,gcfg.lang);
++            auto ids=db.find_nodes_matching(uri,opts.include_senses);
++            if(ids.size()==1)return ids.front();
++            std::cerr<<"unresolved or ambiguous endpoint "<<uri<<"; choose exact URI from:";
++            for(auto id:db.find_nodes_matching(uri,true))std::cerr<<" "<<db.node_uri(id);
++            std::cerr<<"\n";return {};
++        };
++        auto a=one(std::string_view(raw).substr(0,sep)),b=one(std::string_view(raw).substr(sep+1));
++        if(!a||!b||*a==*b){if(a&&b)std::cerr<<"pair endpoints must be distinct\n";return {};}
++        return Pair{*a,*b};
+     };
+-    std::vector<SigStep> sig;
+-    std::unordered_set<uint32_t> seen_sig;
+-
+-    for (uint32_t aid : a_ids) {
+-        for (const auto& e : db.out_edges(aid)) {
+-            if (b_set.count(e.target)) {
+-                uint32_t k = (static_cast<uint32_t>(e.rel_id) << 1) | 1U;
+-                if (seen_sig.insert(k).second) sig.push_back(SigStep{e.rel_id, true, e.weight});
+-            }
+-        }
+-        for (const auto& e : db.in_edges(aid)) {
+-            if (b_set.count(e.target)) {
+-                uint32_t k = (static_cast<uint32_t>(e.rel_id) << 1);
+-                if (seen_sig.insert(k).second) sig.push_back(SigStep{e.rel_id, false, e.weight});
+-            }
+-        }
+-    }
+-
+-    if (sig.empty()) {
+-        std::cerr << "cnet analogy: no direct relation between " << a_uri << " and " << b_uri << "\n";
+-        return static_cast<int>(ExitCode::NoResult);
+-    }
+-
+-    // Pick rarest relation in signature as anchor scan
+-    size_t anchor_idx = 0;
+-    uint64_t best_cnt = UINT64_MAX;
+-    for (size_t i = 0; i < sig.size(); ++i) {
+-        uint64_t cnt = db.rel_edges(sig[i].rel_id).size();
+-        if (cnt < best_cnt) {
+-            best_cnt = cnt;
+-            anchor_idx = i;
+-        }
+-    }
+-
+-    const auto& anchor = sig[anchor_idx];
+-    struct PairMatch {
+-        uint32_t x;
+-        uint32_t y;
+-        size_t matched_rels;
+-        float score;
++    if(opts.edge_cap<1||opts.edge_cap>1024||opts.candidate_budget<1||opts.candidate_budget>1000000||!std::isfinite(opts.min_weight))return static_cast<int>(ExitCode::Usage);
++    std::vector<uint16_t> allowed;
++    if(!opts.rel_filter.empty())for(auto raw:split_sv(opts.rel_filter,',')){auto id=db.find_rel(trim(raw));if(!id){std::cerr<<"unknown relation filter: "<<raw<<"\n";return static_cast<int>(ExitCode::Usage);}allowed.push_back(*id);}
++    auto seed=resolve(opts.target);if(!seed)return static_cast<int>(ExitCode::NoResult);
++    auto [a,b]=*seed;
++    auto profile=[&](Pair p,bool explain=false){return extract(db,p.first,p.second,opts.min_weight,opts.edge_cap,allowed,explain);};
++    auto q=profile(*seed,true);
++    auto str=[&](std::string_view x){out<<'"'<<json_escape(x)<<'"';};
++    auto pair_json=[&](Pair p){out<<'[';str(db.node_uri(p.first));out<<',';str(db.node_uri(p.second));out<<']';};
++    auto emit_features=[&](const Features& f){out<<'[';bool first=true;for(const auto& [k,v]:f){if(!first)out<<',';first=false;out<<"{\"key\":";str(k);out<<",\"count\":"<<v.count<<",\"witnesses\":[";for(size_t i=0;i<v.witnesses.size();++i){if(i)out<<',';str(v.witnesses[i]);}out<<"]}";}out<<']';};
++    auto emit_profile=[&](const Profile& p){out<<"{\"truncated\":"<<(p.truncated?"true":"false")<<",\"direct\":";emit_features(p.direct);out<<",\"roles\":";emit_features(p.roles);out<<",\"bridges\":";emit_features(p.bridges);out<<",\"lexical\":";emit_features(p.lexical);out<<",\"neighbor_shapes\":";emit_features(p.shapes);out<<'}';};
++    auto emit_score=[&](const Comparison& c){out<<"\"score\":"<<c.score<<",\"direct\":"<<c.direct<<",\"roles\":"<<c.roles<<",\"bridges\":"<<c.bridges<<",\"lexical\":"<<c.lexical<<",\"shapes\":"<<c.shapes<<",\"rooted_incidence_isomorphic\":"<<(c.exact_decidable?(c.exact_star?"true":"false"):"null")<<",\"role_evidence\":"<<(c.evidence?"true":"false");};
++    out<<std::fixed<<std::setprecision(6);
++    if(!opts.compare_pair.empty()){
++        auto target=resolve(opts.compare_pair);if(!target)return static_cast<int>(ExitCode::NoResult);
++        auto p=profile(*target,true);auto c=compare(q,p);
++        // Comparison is intentionally JSON, regardless of table default, to retain evidence.
++        out<<"{\"method\":\"rooted_motif_baseline_v1\",\"pair\":";pair_json(*seed);out<<",\"candidate\":";pair_json(*target);out<<',';emit_score(c);out<<",\"query_profile\":";emit_profile(q);out<<",\"candidate_profile\":";emit_profile(p);out<<",\"correspondence\":[";
++        if(c.exact_star){bool first=true;auto mapping=[&](uint32_t x,uint32_t y){if(!first)out<<',';first=false;out<<'[';str(db.node_uri(x));out<<',';str(db.node_uri(y));out<<']';};mapping(a,target->first);mapping(b,target->second);for(const auto& [k,ids]:q.groups){const auto& other=p.groups.at(k);for(size_t i=0;i<ids.size();++i)mapping(ids[i],other[i]);}}
++        out<<"]}\n";
++        return static_cast<int>(ExitCode::Ok);
++    }
++    struct Anchor{uint16_t rid;bool out;};std::vector<Anchor> anchors;
++    auto parse_anchor=[&](const std::string& k)->std::optional<Anchor>{auto rid=db.find_rel(k.substr(1));if(!rid)return {};return Anchor{*rid,k[0]=='>'};};
++    for(const auto& [k,v]:q.direct)if(auto a=parse_anchor(k))anchors.push_back(*a);
++    std::vector<std::pair<Anchor,Anchor>> bridges;
++    for(const auto& [k,v]:q.bridges){auto sep=k.find('|');auto l=parse_anchor(k.substr(0,sep)),r=parse_anchor(k.substr(sep+1));if(l&&r)bridges.emplace_back(*l,*r);}
++    if(anchors.empty()&&bridges.empty()){std::cerr<<"no direct or shared-neighbor anchor for retrieval; use --compare to evaluate arbitrary pairs\n";return static_cast<int>(ExitCode::NoResult);}
++    auto frequency=[&](Anchor x){return db.rel_edges(x.rid).size();};
++    std::sort(anchors.begin(),anchors.end(),[&](auto x,auto y){return std::tuple(frequency(x),x.rid,x.out)<std::tuple(frequency(y),y.rid,y.out);});
++    std::sort(bridges.begin(),bridges.end(),[&](auto x,auto y){auto key=[&](auto z){return std::tuple(std::min(frequency(z.first),frequency(z.second)),std::max(frequency(z.first),frequency(z.second)),z.first.rid,z.second.rid,z.first.out,z.second.out);};return key(x)<key(y);});
++    struct Row{Pair p;Comparison c;bool truncated;};std::vector<Row> rows;
++    std::unordered_set<uint64_t> seen; bool budget_hit=false,work_hit=false;size_t scanned=0;
++    const size_t work_budget=std::max<size_t>(1000000,static_cast<size_t>(opts.candidate_budget)*100);
++    auto stopped=[&](){return budget_hit||work_hit||was_interrupted();};
++    auto work=[&](){if(scanned>=work_budget){work_hit=true;return false;}++scanned;return !stopped();};
++    auto eligible=[&](float weight){return std::isfinite(weight)&&weight>=opts.min_weight;};
++    auto consider=[&](Pair p){
++        if(p.first==p.second||p==*seed)return;
++        if(concept_lang(db.node_uri(p.first))!=concept_lang(db.node_uri(a))||concept_lang(db.node_uri(p.second))!=concept_lang(db.node_uri(b)))return;
++        // Cross-pair baseline: avoid lexical copies or reuse of either query endpoint.
++        for(auto x:{p.first,p.second})for(auto y:{a,b})if(concept_base_uri(db.node_uri(x))==concept_base_uri(db.node_uri(y)))return;
++        if(!seen.insert(pack_pair(p.first,p.second)).second)return;
++        if(rows.size()>=static_cast<size_t>(opts.candidate_budget)){budget_hit=true;return;}
++        auto candidate=profile(p);rows.push_back({p,compare(q,candidate),candidate.truncated});
+     };
+-    std::vector<PairMatch> matches;
+-    std::unordered_set<uint64_t> seen_pairs;
+-
+-    for (const auto& e : db.rel_edges(anchor.rel_id)) {
+-        if (was_interrupted()) return static_cast<int>(ExitCode::Interrupted);
+-        if (e.weight < opts.min_weight) break;
+-
+-        uint32_t x = anchor.outgoing ? e.src : e.dst;
+-        uint32_t y = anchor.outgoing ? e.dst : e.src;
+-        if (a_ids[0] == x && b_set.count(y)) continue;
+-
+-        uint64_t pk = pack_pair(x, y);
+-        if (!seen_pairs.insert(pk).second) continue;
+-
+-        // Check how many of the signature relations hold between x and y
+-        size_t matched = 1;
+-        float wsum = e.weight;
+-        NodeMasks mx = db.node_masks(x);
+-        for (size_t i = 0; i < sig.size(); ++i) {
+-            if (i == anchor_idx) continue;
+-            uint16_t rid = sig[i].rel_id;
+-            uint64_t bit = (rid < kMaxMaskRels) ? (1ULL << rid) : 0ULL;
+-            if (sig[i].outgoing) {
+-                if (bit && !(mx.out_mask & bit)) continue;
+-                for (const auto& oe : db.out_edges(x)) {
+-                    if (oe.rel_id == rid && oe.target == y) {
+-                        ++matched;
+-                        wsum += oe.weight;
+-                        break;
+-                    }
+-                }
+-            } else {
+-                if (bit && !(mx.in_mask & bit)) continue;
+-                for (const auto& ie : db.in_edges(x)) {
+-                    if (ie.rel_id == rid && ie.target == y) {
+-                        ++matched;
+-                        wsum += ie.weight;
+-                        break;
+-                    }
+-                }
+-            }
+-        }
+-
+-        // Prioritize full signature matches
+-        float score = static_cast<float>(matched) * 100.0f + wsum;
+-        matches.push_back(PairMatch{x, y, matched, score});
+-        if (sig.size() == 1 && static_cast<int>(matches.size()) >= opts.limit * 2) break;
+-        if (matches.size() >= 50000) break;
+-    }
+-
+-    std::sort(matches.begin(), matches.end(), [](const PairMatch& p, const PairMatch& q) {
+-        return p.score > q.score;
+-    });
+-    if (opts.limit > 0 && static_cast<int>(matches.size()) > opts.limit) {
+-        matches.resize(opts.limit);
+-    }
+-
+-    if (opts.format == OutputFormat::Json) {
+-        out << "{\n  \"pair\": [\"" << json_escape(a_uri) << "\", \"" << json_escape(b_uri) << "\"],\n  \"relations\": [";
+-        for (size_t i = 0; i < sig.size(); ++i) {
+-            if (i > 0) out << ", ";
+-            out << "\"" << (sig[i].outgoing ? "" : "^") << json_escape(db.rel_name(sig[i].rel_id)) << "\"";
+-        }
+-        out << "],\n  \"analogies\": [\n";
+-        for (size_t i = 0; i < matches.size(); ++i) {
+-            const auto& m = matches[i];
+-            out << "    {\"x\":\"" << json_escape(db.node_uri(m.x))
+-                << "\",\"y\":\"" << json_escape(db.node_uri(m.y))
+-                << "\",\"matched_rels\":" << m.matched_rels
+-                << ",\"score\":" << std::fixed << std::setprecision(3) << m.score << "}";
+-            if (i + 1 < matches.size()) out << ",";
+-            out << "\n";
+-        }
+-        out << "  ]\n}\n";
+-    } else if (opts.format == OutputFormat::Tsv) {
+-        out << "x\ty\tmatched_rels\tscore\n";
+-        for (const auto& m : matches) {
+-            out << db.node_uri(m.x) << "\t" << db.node_uri(m.y) << "\t" << m.matched_rels
+-                << "\t" << std::fixed << std::setprecision(3) << m.score << "\n";
+-        }
+-    } else {
+-        out << pal.bold_cyan << concept_label(a_uri) << " : " << concept_label(b_uri) << pal.reset << "  [";
+-        for (size_t i = 0; i < sig.size(); ++i) {
+-            if (i > 0) out << ", ";
+-            out << (sig[i].outgoing ? "->" : "<-") << db.rel_name(sig[i].rel_id);
+-        }
+-        out << "]\n\n";
+-        out << std::left << std::setw(28) << "X"
+-            << std::setw(28) << "Y"
+-            << std::right << std::setw(10) << "RELS"
+-            << std::setw(10) << "SCORE" << "\n";
+-        out << std::string(76, '-') << "\n";
+-        for (const auto& m : matches) {
+-            out << std::left << std::setw(28) << concept_label(db.node_uri(m.x))
+-                << std::setw(28) << concept_label(db.node_uri(m.y))
+-                << std::right << std::setw(4) << m.matched_rels << "/" << std::setw(5) << std::left << sig.size()
+-                << std::right << std::setw(10) << std::fixed << std::setprecision(2) << m.score << "\n";
+-        }
+-    }
+-    return matches.empty() ? static_cast<int>(ExitCode::NoResult) : static_cast<int>(ExitCode::Ok);
++    // A bridge is A--z--B, with both directions and labels preserved. Scan the rarer leg first.
++    for(auto [left,right]:bridges){
++        bool swap=frequency(right)<frequency(left);Anchor first=swap?right:left,second=swap?left:right;
++        for(const auto& e:db.rel_edges(first.rid)){
++            if(!work())break;if(!eligible(e.weight))continue;
++            auto x=first.out?e.src:e.dst,z=first.out?e.dst:e.src;
++            for(const auto& f:second.out?db.in_edges(z):db.out_edges(z)){
++                if(!work())break;if(f.rel_id!=second.rid||!eligible(f.weight)||f.target==z||x==z)continue;
++                consider(swap?Pair{f.target,x}:Pair{x,f.target});if(stopped())break;
++            }if(stopped())break;
++        }if(stopped())break;
++    }
++    for(auto anchor:anchors){if(stopped())break;for(const auto& e:db.rel_edges(anchor.rid)){
++        if(!work())break;if(!eligible(e.weight))continue;
++        consider(anchor.out?Pair{e.src,e.dst}:Pair{e.dst,e.src});if(stopped())break;
++    }}
++    if(was_interrupted())return static_cast<int>(ExitCode::Interrupted);
++    size_t evaluated=rows.size();
++    std::sort(rows.begin(),rows.end(),[](const Row& x,const Row& y){if(x.c.score!=y.c.score)return x.c.score>y.c.score;if(x.c.lexical!=y.c.lexical)return x.c.lexical>y.c.lexical;return x.p<y.p;});
++    if(opts.limit>0&&rows.size()>static_cast<size_t>(opts.limit))rows.resize(opts.limit);
++    if(opts.format==OutputFormat::Json){
++        out<<"{\"method\":\"rooted_motif_baseline_v1\",\"retrieval\":\"bridge_then_direct_bounded\",\"pair\":";pair_json(*seed);out<<",\"candidate_budget\":"<<opts.candidate_budget<<",\"evaluated\":"<<evaluated<<",\"scanned\":"<<scanned<<",\"budget_hit\":"<<(budget_hit?"true":"false")<<",\"work_budget\":"<<work_budget<<",\"work_budget_hit\":"<<(work_hit?"true":"false")<<",\"edge_cap\":"<<opts.edge_cap<<",\"query_profile\":";emit_profile(q);out<<",\"analogies\":[";
++        for(size_t i=0;i<rows.size();++i){if(i)out<<',';const auto& r=rows[i];out<<"{\"x\":";str(db.node_uri(r.p.first));out<<",\"y\":";str(db.node_uri(r.p.second));out<<',';emit_score(r.c);out<<",\"truncated\":"<<(r.truncated?"true":"false")<<'}';}out<<"]}\n";
++    }else{
++        out<<"# Rooted motif baseline; candidates="<<evaluated<<" budget_hit="<<budget_hit<<" work_budget_hit="<<work_hit<<" query_truncated="<<q.truncated<<" (not semantic equivalence)\n";
++        out<<"x\ty\tscore\tdirect\troles\tbridges\tlexical\tshapes\ttruncated\n";
++        for(const auto& r:rows)out<<db.node_uri(r.p.first)<<'\t'<<db.node_uri(r.p.second)<<'\t'<<r.c.score<<'\t'<<r.c.direct<<'\t'<<r.c.roles<<'\t'<<r.c.bridges<<'\t'<<r.c.lexical<<'\t'<<r.c.shapes<<'\t'<<r.truncated<<'\n';
++    }
++    return rows.empty()?static_cast<int>(ExitCode::NoResult):static_cast<int>(ExitCode::Ok);
+ }
+ 
+ int run_concept_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette& pal) {
+@@ -525,7 +448,7 @@
+     std::unordered_set<uint16_t> allowed_rels;
+     if (!opts.rel_filter.empty()) {
+         for (auto sv : split_sv(opts.rel_filter, ',')) {
+-            if (auto rid = db.find_rel(sv)) allowed_rels.insert(*rid);
++            if (auto rid = db.find_rel(trim(sv))) allowed_rels.insert(*rid); else {std::cerr<<"unknown relation filter: "<<sv<<"\n";return static_cast<int>(ExitCode::Usage);}
+         }
+     }
+ 
+@@ -571,7 +494,7 @@
+         size_t scanned = 0;
+         for (const auto& e : span) {
+             if (++scanned > 1500) break; // guard mega-hubs
+-            if (e.rel_id != f.rel_id) continue;
++            if (e.rel_id != f.rel_id || e.weight<opts.min_weight || !std::isfinite(e.weight)) continue;
+             if (seed_set.count(e.target)) continue;
+             if (concept_base_uri(db.node_uri(e.target)) == concept_base_uri(uri)) continue;
+ 
+@@ -597,7 +520,7 @@
+         ranked.push_back(Ranked{kv.first, kv.second.score, kv.second.shared_features, std::move(kv.second.witnesses)});
+     }
+     std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
+-        return a.score > b.score;
++        return a.score != b.score ? a.score > b.score : a.id < b.id;
+     });
+     if (opts.limit > 0 && static_cast<int>(ranked.size()) > opts.limit) {
+         ranked.resize(opts.limit);
+@@ -659,6 +582,7 @@
+     std::unordered_map<std::string, int> var_id;
+     std::vector<std::optional<uint32_t>> fixed_node;
+     std::vector<PatternEdge> pedges;
++    bool missing_literal=false;
+ 
+     auto intern_var = [&](std::string_view raw) -> int {
+         std::string s = trim(raw);
+@@ -672,6 +596,7 @@
+             std::string lit = (s.front() == '\'') ? s.substr(1, s.size() - 2) : s;
+             std::string norm = normalize_concept(lit, gcfg.lang);
+             fixed_node.push_back(db.find_node(norm));
++            if(!fixed_node.back()){missing_literal=true;std::cerr<<"unknown anchored node: "<<norm<<"\n";}
+         } else {
+             fixed_node.push_back(std::nullopt);
+         }
+@@ -682,7 +607,8 @@
+         for (auto clause_sv : split_sv(opts.pattern, ';')) {
+             std::string c = trim(clause_sv);
+             if (c.empty()) continue;
+-            size_t lb = c.find('-');
++            size_t lb = c.find(" -");
++            if(lb!=std::string::npos)++lb; else lb=c.find('-');
+             size_t rb = c.find("->");
+             if (lb == std::string::npos || rb == std::string::npos || rb <= lb) {
+                 std::cerr << "cnet analogy: invalid pattern clause (expected 'X -Rel-> Y'): " << c << "\n";
+@@ -715,19 +641,24 @@
+         std::unordered_set<uint16_t> allow_r;
+         if (!opts.rel_filter.empty()) {
+             for (auto sv : split_sv(opts.rel_filter, ',')) {
+-                if (auto r = db.find_rel(sv)) allow_r.insert(*r);
++                if (auto r = db.find_rel(trim(sv))) allow_r.insert(*r); else {std::cerr<<"unknown relation filter: "<<sv<<"\n";return static_cast<int>(ExitCode::Usage);}
+             }
+         }
+         int root_v = intern_var("X0");
+         int count = 0;
++        std::map<uint32_t,int> neighbor_vars{{*nid,root_v}};
+         for (const auto& e : db.out_edges(*nid)) {
++            if(!std::isfinite(e.weight)||e.weight<opts.min_weight)continue;
+             if (!allow_r.empty() && !allow_r.count(e.rel_id)) continue;
+-            int tv = intern_var("X" + std::to_string(count + 1));
++            auto [it,inserted]=neighbor_vars.try_emplace(e.target,-1);
++            if(inserted)it->second=intern_var("X" + std::to_string(count + 1));
++            int tv=it->second;
+             pedges.push_back(PatternEdge{root_v, tv, e.rel_id});
+             if (++count >= 3) break;
+         }
+     }
+ 
++    if(missing_literal)return static_cast<int>(ExitCode::NoResult);
+     if (pedges.empty()) {
+         std::cerr << "cnet analogy: empty subgraph pattern\n";
+         return static_cast<int>(ExitCode::Usage);
+@@ -761,6 +692,9 @@
+     std::vector<bool> assigned(V, false);
+     std::unordered_set<uint32_t> used_nodes;
+     std::vector<std::vector<uint32_t>> solutions;
++    std::set<std::vector<uint32_t>> unique_solutions;
++    size_t search_steps=0; bool search_capped=false;
++    constexpr size_t search_budget=5000000;
+ 
+     auto node_ok = [&](int var, uint32_t nid) -> bool {
+         if (fixed_node[var] && *fixed_node[var] != nid) return false;
+@@ -770,19 +704,19 @@
+         if ((m.in_mask & req_in[var]) != req_in[var]) return false;
+         // Verify edges to already-assigned neighbors
+         for (const auto& [nv, rid] : adj_out[var]) {
+-            if (assigned[nv]) {
++            if (assigned[nv] || nv==var) {
+                 bool found = false;
+                 for (const auto& e : db.out_edges(nid)) {
+-                    if (e.rel_id == rid && e.target == cur_map[nv]) { found = true; break; }
++                    if (e.rel_id == rid && e.target == (nv==var?nid:cur_map[nv]) && std::isfinite(e.weight) && e.weight>=opts.min_weight) { found = true; break; }
+                 }
+                 if (!found) return false;
+             }
+         }
+         for (const auto& [pv, rid] : adj_in[var]) {
+-            if (assigned[pv]) {
++            if (assigned[pv] || pv==var) {
+                 bool found = false;
+                 for (const auto& e : db.in_edges(nid)) {
+-                    if (e.rel_id == rid && e.target == cur_map[pv]) { found = true; break; }
++                    if (e.rel_id == rid && e.target == (pv==var?nid:cur_map[pv]) && std::isfinite(e.weight) && e.weight>=opts.min_weight) { found = true; break; }
+                 }
+                 if (!found) return false;
+             }
+@@ -792,7 +726,7 @@
+ 
+     // Backtracking solver over remaining unassigned variables connected to assigned frontier
+     std::function<void()> backtrack = [&]() {
+-        if (was_interrupted()) return;
++        if (was_interrupted()||search_capped) return;
+         if (opts.limit > 0 && static_cast<int>(solutions.size()) >= opts.limit) return;
+ 
+         // Pick next unassigned variable connected to an assigned variable (most constrained)
+@@ -822,16 +756,25 @@
+             bool all_done = true;
+             for (int v = 0; v < V; ++v) if (!assigned[v]) { all_done = false; next_var = v; break; }
+             if (all_done) {
+-                solutions.push_back(cur_map);
++                if(unique_solutions.insert(cur_map).second)solutions.push_back(cur_map);
+                 return;
+             }
+-            // Disconnected component: scan fixed or first edge
+-            return;
++            // Start a disconnected component using a fixed node or a relation posting list.
++            auto try_node=[&](uint32_t nid){if(++search_steps>search_budget){search_capped=true;return;}if(!node_ok(next_var,nid))return;assigned[next_var]=true;cur_map[next_var]=nid;used_nodes.insert(nid);backtrack();used_nodes.erase(nid);assigned[next_var]=false;};
++            if(fixed_node[next_var])try_node(*fixed_node[next_var]);
++            else if(!adj_out[next_var].empty()||!adj_in[next_var].empty()){
++                bool outgoing=!adj_out[next_var].empty();auto rid=outgoing?adj_out[next_var][0].second:adj_in[next_var][0].second;
++                std::unordered_set<uint32_t> visited;
++                for(const auto& e:db.rel_edges(rid)){if(++search_steps>search_budget){search_capped=true;break;}if(e.weight<opts.min_weight||!std::isfinite(e.weight))continue;auto nid=outgoing?e.src:e.dst;if(visited.insert(nid).second)try_node(nid);if(search_capped||was_interrupted()||(opts.limit>0&&solutions.size()>=static_cast<size_t>(opts.limit)))break;}
++            }return;
+         }
+ 
+         auto adj = anchor_is_out ? db.out_edges(cur_map[anchor_var]) : db.in_edges(cur_map[anchor_var]);
++        std::unordered_set<uint32_t> visited;
+         for (const auto& e : adj) {
++            if(++search_steps>search_budget){search_capped=true;return;}
+             if (e.rel_id != anchor_rid || e.weight < opts.min_weight) continue;
++            if(!std::isfinite(e.weight)||!visited.insert(e.target).second)continue;
+             if (!node_ok(next_var, e.target)) continue;
+             assigned[next_var] = true;
+             cur_map[next_var] = e.target;
+@@ -847,12 +790,15 @@
+     for (const auto& e : db.rel_edges(se.rel_id)) {
+         if (was_interrupted()) return static_cast<int>(ExitCode::Interrupted);
+         if (e.weight < opts.min_weight) break;
++        if(++search_steps>search_budget){search_capped=true;break;}
++        if(!std::isfinite(e.weight)|| (se.u==se.v && e.src!=e.dst))continue;
+         if (!node_ok(se.u, e.src)) continue;
+         assigned[se.u] = true;
+         cur_map[se.u] = e.src;
+         used_nodes.insert(e.src);
+ 
+-        if (node_ok(se.v, e.dst)) {
++        if(se.u==se.v){backtrack();}
++        else if (node_ok(se.v, e.dst)) {
+             assigned[se.v] = true;
+             cur_map[se.v] = e.dst;
+             used_nodes.insert(e.dst);
+@@ -863,11 +809,15 @@
+ 
+         used_nodes.erase(e.src);
+         assigned[se.u] = false;
++        if(search_capped)break;
+         if (opts.limit > 0 && static_cast<int>(solutions.size()) >= opts.limit) break;
+     }
+ 
++    if(was_interrupted())return static_cast<int>(ExitCode::Interrupted);
++    if(search_capped)std::cerr<<"pattern search budget exhausted; results incomplete\n";
++    if(opts.limit>0&&solutions.size()>=static_cast<size_t>(opts.limit))std::cerr<<"pattern result limit reached; completeness unknown\n";
+     if (opts.format == OutputFormat::Json) {
+-        out << "{\n  \"variables\": [";
++        out << "{\n  \"method\":\"injective_non_induced\",\n  \"search_budget_hit\":"<<(search_capped?"true":"false")<<",\"limit_reached\":"<<((opts.limit>0&&solutions.size()>=static_cast<size_t>(opts.limit))?"true":"false")<<",\n  \"variables\": [";
+         for (int i = 0; i < V; ++i) {
+             if (i > 0) out << ", ";
+             out << "\"" << json_escape(var_names[i]) << "\"";
+@@ -898,7 +848,7 @@
+             out << "\n";
+         }
+     } else {
+-        out << pal.bold_cyan << "Isomorphic subgraph matches (" << solutions.size() << " found):" << pal.reset << "\n\n";
++        out << pal.bold_cyan << "Injective non-induced pattern matches (" << solutions.size() << " found):" << pal.reset << "\n\n";
+         for (int i = 0; i < V; ++i) {
+             out << std::left << std::setw(24) << var_names[i];
+         }
+@@ -911,6 +861,7 @@
+         }
+     }
+ 
++    if(search_capped)return static_cast<int>(ExitCode::Runtime);
+     return solutions.empty() ? static_cast<int>(ExitCode::NoResult) : static_cast<int>(ExitCode::Ok);
+ }
+ 
+@@ -922,6 +873,7 @@
+         return static_cast<int>(ExitCode::Runtime);
+     }
+ 
++    if(!std::isfinite(opts.min_weight)||opts.limit<0)return static_cast<int>(ExitCode::Usage);
+     AnalogyMode mode = opts.mode;
+     if (mode == AnalogyMode::Auto) {
+         if (!opts.pattern.empty()) {
+--- a/src/analogy_cmd.hpp
++++ b/src/analogy_cmd.hpp
+@@ -24,7 +24,10 @@
+     std::string rel_filter;   // Optional comma-separated relation filter
+     int limit = 15;
+     float min_weight = 0.0f;
+-    bool include_senses = true;
++    bool include_senses = false; // exact URI by default
++    std::string compare_pair; // direct diagnostic comparison, no retrieval gate
++    int candidate_budget = 10000;
++    int edge_cap = 96;
+     OutputFormat format = OutputFormat::Table;
+     std::string output_path;
+     RuleSet rules;
+--- a/src/common.hpp
++++ b/src/common.hpp
+@@ -10,7 +10,7 @@
+ 
+ namespace cnet {
+ 
+-inline constexpr const char* kVersion = "0.1.0";
++inline constexpr const char* kVersion = "0.2.0-dev";
+ 
+ enum class ExitCode : int {
+     Ok = 0,
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -100,22 +100,26 @@
+        << "  cnet isomorph [options] [target]\n\n"
+        << "MODES (auto-detected from target, or forced via flags):\n"
+        << "  cnet analogy                      Profile all relations in ConceptNet\n"
+-       << "  cnet analogy <Relation>           Find isomorphic, converse, or analogous relations\n"
+-       << "  cnet analogy <A>:<B>              Find pairs (X:Y) with the same relational signature\n"
++       << "  cnet analogy <Relation>           Compare relation overlap and profiles\n"
++       << "  cnet analogy <A>:<B>              Rank candidate pairs by sparse rooted motifs\n"
+        << "  cnet analogy <Concept>            Find structurally analogous concepts via shared roles\n"
+-       << "  cnet analogy --pattern \"...\"      Exact labeled subgraph isomorphism across ConceptNet\n\n"
++       << "  cnet analogy --pattern \"...\"      Injective non-induced labeled pattern matching\n\n"
+        << "OPTIONS:\n"
+-       << "      --relations         Force relation-level isomorphism mode\n"
++       << "      --relations         Force relation profile/overlap mode\n"
+        << "      --pair              Force pair analogy mode (A:B)\n"
+        << "      --concept           Force concept structural analogy mode\n"
+-       << "      --subgraph          Force subgraph isomorphism mode\n"
++       << "      --subgraph          Force labeled pattern mode\n"
+        << "  -P, --pattern <spec>    Semicolon-separated pattern, e.g. 'X -IsA-> Y; X -CapableOf-> Z'\n"
+        << "                          Quote literals with single quotes to anchor: \"'dog' -IsA-> Y\"\n"
+-       << "  -D, --define <name=expr> Test a custom defined relation for isomorphism against ConceptNet\n"
++       << "  -D, --define <name=expr> Compare a bounded custom relation with indexed relations\n"
+        << "  -r, --rel <rels>        Restrict concept/subgraph matching to specific relations\n"
+        << "  -l, --limit <N>         Maximum results (default: 15)\n"
+        << "  -w, --min-weight <F>    Minimum edge weight\n"
+-       << "      --exact             Do not merge POS/sense sub-nodes\n"
++       << "      --exact             Use exact URI (default)\n"
++       << "      --include-senses    Explicitly allow sense expansion (ambiguous pair inputs rejected)\n"
++       << "      --compare <X:Y>     Compare two exact pairs, with feature evidence\n"
++       << "      --candidate-budget <N>  Maximum pair candidates (default 10000)\n"
++       << "      --edge-cap <N>      Per-direction neighborhood cap (default 96)\n"
+        << "  -f, --format <fmt>      table (default), json, tsv\n"
+        << "  -o, --output <path>     Write output to file\n";
+ }
+@@ -540,6 +544,13 @@
+                 continue;
+             }
+             if (a == "--exact") { aopts.include_senses = false; continue; }
++            if (a == "--include-senses") { aopts.include_senses = true; continue; }
++            if (a == "--compare") { aopts.compare_pair = need_val(i, a); aopts.mode = AnalogyMode::Pair; continue; }
++            if (a == "--candidate-budget" || a == "--edge-cap") {
++                int& n = a == "--candidate-budget" ? aopts.candidate_budget : aopts.edge_cap;
++                if (!parse_int(need_val(i, a), n) || n < 1 || n > (a == "--edge-cap" ? 1024 : 1000000)) return static_cast<int>(ExitCode::Usage);
++                continue;
++            }
+             if (a == "-f" || a == "--format") {
+                 auto fmt = parse_format(need_val(i, a));
+                 if (!fmt) {
+--- /dev/null
++++ b/src/structure.cpp
+@@ -0,0 +1,51 @@
++#include "structure.hpp"
++#include "common.hpp"
++#include <algorithm>
++#include <cmath>
++#include <set>
++#include <tuple>
++namespace cnet::structure {
++namespace {
++struct Leg {uint32_t neighbor;uint16_t rel;bool out;};
++std::string label(const IndexDB& db,const Leg& e){return std::string(e.out?">":"<")+std::string(db.rel_name(e.rel));}
++void add(Features& f,const std::string& k,const std::string& witness){auto& x=f[k];++x.count;if(!witness.empty()&&x.witnesses.size()<4)x.witnesses.push_back(witness);}
++std::string edge(const IndexDB& db,uint32_t u,const Leg& l){return std::string(db.node_uri(u))+" "+label(db,l)+" "+std::string(db.node_uri(l.neighbor));}
++bool allowed(uint16_t r,const std::vector<uint16_t>& rs){return rs.empty()||std::find(rs.begin(),rs.end(),r)!=rs.end();}
++std::vector<Leg> legs(const IndexDB& db,uint32_t u,uint32_t other,float min,size_t cap,const std::vector<uint16_t>& rs,Profile& p){
++ std::vector<Leg> result; std::set<std::tuple<uint32_t,uint16_t,bool>> seen;
++ for(bool out:{true,false}){size_t kept=0;for(const auto& e:out?db.out_edges(u):db.in_edges(u)){
++  if(!std::isfinite(e.weight)||e.weight<min||!allowed(e.rel_id,rs))continue;
++  if(e.target==u||e.target==other)continue; // root-to-root is a separate channel
++  if(concept_lang(db.node_uri(e.target))!=concept_lang(db.node_uri(u)))continue;
++  if(!seen.emplace(e.target,e.rel_id,out).second)continue;
++  if(kept==cap){p.truncated=true;break;} ++kept;
++  Leg l{e.target,e.rel_id,out};result.push_back(l);
++ }}return result;
++}
++double jac(const Features& a,const Features& b){auto i=a.begin(),j=b.begin();double n=0,d=0;while(i!=a.end()||j!=b.end()){
++ if(j==b.end()||(i!=a.end()&&i->first<j->first)){d+=std::log1p(i++->second.count);}
++ else if(i==a.end()||j->first<i->first){d+=std::log1p(j++->second.count);}
++ else{double x=std::log1p(i++->second.count),y=std::log1p(j++->second.count);n+=std::min(x,y);d+=std::max(x,y);}}
++ return d? n/d:0; // absent evidence never earns credit
++}
++}
++Profile extract(const IndexDB& db,uint32_t a,uint32_t b,float min,size_t cap,const std::vector<uint16_t>& rs,bool explain){
++ Profile p;std::set<std::pair<uint16_t,bool>> direct;
++ for(bool out:{true,false})for(const auto& e:out?db.out_edges(a):db.in_edges(a))if(e.target==b&&std::isfinite(e.weight)&&e.weight>=min&&allowed(e.rel_id,rs)&&direct.emplace(e.rel_id,out).second){Leg l{b,e.rel_id,out};add(p.direct,label(db,l),explain?edge(db,a,l):"");}
++ auto A=legs(db,a,b,min,cap,rs,p),B=legs(db,b,a,min,cap,rs,p);
++ for(bool first:{true,false})for(const auto& l:first?A:B){auto u=first?a:b;auto k=std::string(first?"A:":"B:")+label(db,l);auto w=explain?edge(db,u,l):"";add(p.roles,k,w);add(p.lexical,k+":"+std::string(db.node_uri(l.neighbor)),w);}
++ // One signature per distinct neighbor, retaining all labelled incidences to both roots.
++ std::map<uint32_t,std::vector<std::string>> incident;
++ for(bool first:{true,false})for(const auto& l:first?A:B)incident[l.neighbor].push_back(std::string(first?"A:":"B:")+label(db,l));
++ for(auto& [id,labels]:incident){std::sort(labels.begin(),labels.end());std::string key;for(const auto& l:labels){if(!key.empty())key+='|';key+=l;}add(p.shapes,key,explain?std::string(db.node_uri(id)):"");if(explain)p.groups[key].push_back(id);}
++ std::multimap<uint32_t,Leg> by_neighbor;for(auto l:B)by_neighbor.emplace(l.neighbor,l);
++ for(auto l:A){auto [i,j]=by_neighbor.equal_range(l.neighbor);for(;i!=j;++i){auto r=i->second;add(p.bridges,label(db,l)+"|"+label(db,r),explain?edge(db,a,l)+" ; "+edge(db,b,r):"");}}
++ return p;
++}
++Comparison compare(const Profile& a,const Profile& b){Comparison c;c.direct=jac(a.direct,b.direct);c.roles=jac(a.roles,b.roles);c.bridges=jac(a.bridges,b.bridges);c.lexical=jac(a.lexical,b.lexical);c.shapes=jac(a.shapes,b.shapes);c.evidence=!a.roles.empty()&&!b.roles.empty();
++ // Experimental fixed weights, not a calibrated probability; lexical overlap reported separately.
++ c.score=.15*c.direct+.25*c.roles+.25*c.bridges+.35*c.shapes;
++ auto same=[](const Features& x,const Features& y){if(x.size()!=y.size())return false;auto j=y.begin();for(const auto& [k,v]:x){if(k!=j->first||v.count!=j->second.count)return false;++j;}return true;};
++ c.exact_decidable=!a.truncated&&!b.truncated;
++ c.exact_star=c.exact_decidable&&same(a.direct,b.direct)&&same(a.shapes,b.shapes);return c;}
++}
+--- /dev/null
++++ b/src/structure.hpp
+@@ -0,0 +1,15 @@
++#pragma once
++#include "db.hpp"
++#include <map>
++#include <string>
++#include <vector>
++#include <cstddef>
++namespace cnet::structure {
++// Sparse, role-labelled motifs; node identities only in the separate lexical channel.
++struct Feature { unsigned count=0; std::vector<std::string> witnesses; };
++using Features=std::map<std::string,Feature>;
++struct Profile { Features direct, roles, bridges, lexical, shapes; std::map<std::string,std::vector<uint32_t>> groups; bool truncated=false; };
++struct Comparison { double direct=0, roles=0, bridges=0, lexical=0, shapes=0, score=0; bool evidence=false, exact_star=false, exact_decidable=false; };
++Profile extract(const IndexDB&,uint32_t a,uint32_t b,float min_weight=0,size_t edge_cap=96,const std::vector<uint16_t>& relations={},bool explain=false);
++Comparison compare(const Profile&,const Profile&);
++}
