@@ -197,21 +197,30 @@ std::optional<OutputFormat> parse_format(std::string_view s) {
 std::string discover_db_path(const std::string& explicit_path) {
     if (!explicit_path.empty()) return explicit_path;
     if (const char* env_db = std::getenv("CNET_DB")) {
-        if (env_db[0] != '\0' && fs::exists(env_db)) {
+        std::error_code ec;
+        if (env_db[0] != '\0' && fs::exists(env_db, ec) && fs::is_regular_file(env_db, ec)) {
             return env_db;
         }
     }
-    std::vector<std::string> candidates = {
-        "./cnet.idx",
-        "/mnt/e/conceptnet/cnet.idx",
+    std::vector<fs::path> candidates = {
+        fs::path("./cnet.idx"),
     };
-    if (const char* home = std::getenv("HOME")) {
-        candidates.push_back(std::string(home) + "/.local/share/cnet/cnet.idx");
+    if (const char* xdg = std::getenv("XDG_DATA_HOME")) {
+        if (xdg[0] != '\0') {
+            candidates.push_back(fs::path(xdg) / "cnet" / "cnet.idx");
+        }
     }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            candidates.push_back(fs::path(home) / ".local" / "share" / "cnet" / "cnet.idx");
+        }
+    }
+    candidates.emplace_back("/usr/local/share/cnet/cnet.idx");
+    candidates.emplace_back("/usr/share/cnet/cnet.idx");
     for (const auto& p : candidates) {
         std::error_code ec;
         if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
-            return p;
+            return p.string();
         }
     }
     return {};
@@ -219,7 +228,19 @@ std::string discover_db_path(const std::string& explicit_path) {
 
 std::string discover_dump_path(const std::string& explicit_path) {
     if (!explicit_path.empty()) return explicit_path;
-    std::vector<fs::path> dirs = {".", "/mnt/e/conceptnet"};
+    std::vector<fs::path> dirs = {fs::path(".")};
+    if (const char* xdg = std::getenv("XDG_DATA_HOME")) {
+        if (xdg[0] != '\0') {
+            dirs.push_back(fs::path(xdg) / "cnet");
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            dirs.push_back(fs::path(home) / ".local" / "share" / "cnet");
+        }
+    }
+    dirs.emplace_back("/usr/local/share/cnet");
+    dirs.emplace_back("/usr/share/cnet");
     for (const auto& dir : dirs) {
         std::error_code ec;
         if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;

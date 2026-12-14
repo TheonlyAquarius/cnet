@@ -1,52 +1,191 @@
-# cnet 0.2.0-dev — structural foundations
+# cnet
 
-This is an experimental source reconstruction and upgrade of the 18 C++ source/header files supplied in the user's text export. It retains index format v1 and the original indexer/remote/graph/rel modules. The supplied binary index is not duplicated in this package. Automatic operator discovery is deliberately not implemented.
+`cnet` (`0.2.0-dev`) is a fast C++20 command-line explorer, custom relation builder, and structural analogy engine for [ConceptNet](https://conceptnet.io/).
 
-## Build on Ubuntu / WSL
+It compiles ConceptNet's `.csv.gz` assertions dump into a compact memory-mapped binary index (`cnet.idx`) for millisecond offline graph traversals, custom multi-hop relations, labeled subgraph pattern matching, and pair/relation structural analogy queries.
+
+## Dataset Requirement (Read First)
+
+This repository contains **source code only** — it does **not** bundle the ConceptNet dataset.
+
+- **To try `cnet` immediately without downloading anything:** `cnet graph` and `cnet rel` can query the public API with `--remote` (or traverse your own edge files with `--custom-only --edges ...`).
+- **For fast offline queries and all `analogy` / `info` commands:** you need a local `cnet.idx` index built once from the official ConceptNet 5.7 assertions dump (~500 MB `.csv.gz` download; ~230 MB compiled English `cnet.idx`).
+
+See [Installing the ConceptNet Index](#installing-the-conceptnet-index) below for one-command setup, or how to point `cnet` at a dump/index you already downloaded.
+
+## Build & Install
+
+### Dependencies
+
+A C++20 compiler (`g++` or `clang++`), `cmake` (>= 3.16), `pkg-config`, `simdjson`, `libcurl`, and `zlib`.
+
+**Ubuntu / Debian / WSL:**
 
 ```bash
 sudo apt update
 sudo apt install build-essential cmake pkg-config libsimdjson-dev libcurl4-openssl-dev zlib1g-dev
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j2
-./build/cnet --db /path/to/cnet.idx analogy brain:computer -f json
 ```
 
-Full CLI dependency resolution and linking were not possible in the test environment because simdjson development files were absent. The offline harness links the actual local analogy, structure, database, common and rules source files, not a Python imitation. To reproduce the tested build without simdjson/curl/zlib:
+**macOS (Homebrew):**
+
+```bash
+brew install cmake pkg-config simdjson curl zlib
+```
+
+**Fedora:**
+
+```bash
+sudo dnf install gcc-c++ cmake pkgconf-pkg-config simdjson-devel libcurl-devel zlib-devel
+```
+
+### Compile & Install
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+
+# Install for your user (~/.local/bin/cnet — no sudo required):
+cmake --install build --prefix ~/.local
+
+# Or install system-wide (/usr/local/bin/cnet):
+# sudo cmake --install build
+```
+
+> Make sure `~/.local/bin` is on your `PATH` if you use `--prefix ~/.local`.
+
+## Installing the ConceptNet Index
+
+### Option A: Download and install in the standard user location (Recommended)
+
+`~/.local/share/cnet/cnet.idx` follows the XDG Base Directory Specification, requires no `sudo`, works across Linux, WSL, and macOS, and is auto-discovered by `cnet`:
+
+```bash
+mkdir -p ~/.local/share/cnet
+curl -fL -o ~/.local/share/cnet/conceptnet-assertions-5.7.0.csv.gz \
+  https://s3.amazonaws.com/conceptnet/downloads/2019/edges/conceptnet-assertions-5.7.0.csv.gz
+
+cnet index ~/.local/share/cnet/conceptnet-assertions-5.7.0.csv.gz \
+  -o ~/.local/share/cnet/cnet.idx --lang en
+
+# Verify the index is auto-discovered:
+cnet info
+```
+
+You can delete the `.csv.gz` dump afterward if you want to reclaim disk space, or pass `--lang all` (or `--lang en,es,fr`) to include additional languages.
+
+### Option B: Install system-wide (shared multi-user Linux / macOS)
+
+```bash
+sudo mkdir -p /usr/local/share/cnet
+sudo cnet index /path/to/conceptnet-assertions-5.7.0.csv.gz \
+  -o /usr/local/share/cnet/cnet.idx --lang en
+```
+
+### Option C: Already have the dump or `cnet.idx` somewhere else?
+
+If you already downloaded the ConceptNet dump or store `cnet.idx` on another drive (for example on an external volume or a Windows drive in WSL):
+
+```bash
+# Build cnet.idx from an existing dump:
+cnet index /path/to/conceptnet-assertions-5.7.0.csv.gz -o /path/to/cnet.idx
+
+# Point cnet to an existing index for one command:
+cnet --db /path/to/cnet.idx info
+
+# Or set CNET_DB in your shell profile (~/.bashrc, ~/.zshrc):
+export CNET_DB="/path/to/cnet.idx"
+```
+
+### Auto-discovery search order
+
+When `--db` is not passed, `cnet` checks in order:
+
+1. `$CNET_DB` (environment variable)
+2. `./cnet.idx` (current working directory)
+3. `$XDG_DATA_HOME/cnet/cnet.idx` (if `XDG_DATA_HOME` is set)
+4. `$HOME/.local/share/cnet/cnet.idx`
+5. `/usr/local/share/cnet/cnet.idx`
+6. `/usr/share/cnet/cnet.idx`
+
+## Usage Examples
+
+### Try without a local index (`--remote`)
+
+```bash
+cnet --remote dog -d 1 -l 5
+cnet --remote rel CapableOf -l 10 --match bird
+```
+
+### Explore concepts and custom relations (local index)
+
+```bash
+# Inspect index stats or a single concept
+cnet info
+cnet info dog
+
+# Terminal graph view (shorthand for 'cnet graph')
+cnet dog
+cnet dog -d 2 -l 4 -r IsA,CapableOf
+cnet dog --path "IsA -> CapableOf"
+
+# Define a custom composite 2-hop relation on the fly
+cnet dog -D "siblings=out:IsA>in:IsA"
+
+# Export to Graphviz DOT, Mermaid, JSON, or TSV
+cnet dog -f dot -o dog.dot
+cnet dog -f mermaid
+cnet rel CapableOf -l 15 --match animal
+```
+
+### Structural analogy & pattern matching
+
+```bash
+# Rank candidate analogous pairs
+cnet analogy brain:computer -f json -l 10
+
+# Directly compare two pairs with per-channel evidence
+cnet analogy eye:camera --compare map:territory
+cnet analogy /c/en/eye/n/wn/body:/c/en/camera/n/wn/artifact --compare brain:computer
+
+# Injective labeled subgraph pattern matching
+cnet analogy --pattern "X -IsA-> Y; Y -IsA-> Z" -w 1 -f json
+
+# Compare a custom composed relation against indexed relations
+cnet analogy chain -D "chain=out:IsA>out:IsA>out:IsA" -f json
+```
+
+Run `cnet --help` or `cnet <command> --help` (`graph`, `rel`, `analogy`, `index`, `info`) for all options.
+
+## Testing
+
+The regression test suite builds a synthetic ConceptNet v1 fixture in a temporary directory and checks exact brute-force oracle agreement (no external download required):
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+To build and run **only** the offline analogy test harness without `simdjson`, `libcurl`, or `zlib`:
 
 ```bash
 cmake -S . -B build-offline -DCNET_OFFLINE_TEST_ONLY=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-offline -j2
-python3 tests/regression.py ./build-offline/cnet-local-test --index /path/to/cnet.idx --report reproduced-report.json
+ctest --test-dir build-offline --output-on-failure
 ```
 
-The independent synthetic fixture writer uses the v1 on-disk format. The optional `--baseline /path/to/original-offline-harness` argument reproduces the original collision comparison. `test-report.json` and `test-run.log` record the executed results. The original baseline was compiled from unmodified supplied source with a small local CLI harness that used the original `AnalogyOptions` defaults. No changes to the user's actual WSL filesystem or index were made.
-
-## Examples (full CLI)
+You can also run the regression script directly against a real `cnet.idx` index:
 
 ```bash
-./build/cnet --db /path/to/cnet.idx analogy brain:computer -f json -l 10
-./build/cnet --db /path/to/cnet.idx analogy eye:camera --compare map:territory
-./build/cnet --db /path/to/cnet.idx analogy /c/en/eye/n/wn/body:/c/en/camera/n/wn/artifact --compare brain:computer
-./build/cnet --db /path/to/cnet.idx analogy --pattern 'X -IsA-> Y; Y -IsA-> Z' -w 1 -f json
-./build/cnet --db /path/to/cnet.idx analogy chain -D 'chain=out:IsA>out:IsA>out:IsA' -f json
+python3 tests/regression.py ./build/cnet-local-test --index ~/.local/share/cnet/cnet.idx
 ```
 
-For the offline harness, substitute `./build-offline/cnet-local-test /path/to/cnet.idx <target> [options]`; it always returns JSON. For pattern mode use an empty target `''` before `--pattern`. The full CLI retains its original commands and supports new options `--compare X:Y`, `--candidate-budget N` and `--edge-cap N`.
+## Status & Known Limitations
 
-## What changed
+`cnet 0.2.0-dev` is experimental:
+- Structural analogy scoring uses provisional, uncalibrated weights and bounded candidate/neighborhood caps (`--candidate-budget`, `--edge-cap`).
+- The memory-mapped index reader assumes a trusted `cnet.idx` generated by `cnet index`.
 
-- Exact URI lookup by default in analogy mode. Pair expansion with `--include-senses` fails explicitly on ambiguous inputs and reports exact candidate URIs instead of merging unrelated senses. This is boundary handling, not automatic word-sense disambiguation. Legacy concept mode can still explicitly request pooled senses.
-- Pair fingerprints retain directed direct edges, endpoint-specific relation counts, shared-neighbor paths, and the full incidence-label group of each distinct retained neighbor. Lexical neighbor identity is a separate channel. Witnesses are capped at four per feature. No graph embeddings or trained weights.
-- Pair comparison returns separate weighted-multiset Jaccard values (log1p counts). Ranking is 0.15 direct + 0.25 roles + 0.25 bridges + 0.35 neighbor shapes. These weights are provisional, not learned or calibrated. Missing channels score zero. Lexical overlap is a secondary tie-breaker. Scores are not probabilities.
-- Root-preserving incidence isomorphism checks equality of direct labels and the multiset of complete neighbor incidence signatures. Exact matches emit a deterministic bijection. This is exact only for the filtered root-incident projection: it omits edges between non-root neighbors and root self-loops; it does not establish semantic equivalence or whole-graph isomorphism. If either neighborhood cap was reached, exact status is null (unknown). Empty projections may be trivially isomorphic but have zero similarity/evidence.
-- Candidate retrieval uses directed shared-neighbor motifs followed by direct anchors, scanning rare legs first. Search is deterministic and bounded (default 10,000 candidates, 96 retained edges per root per direction; work budget reported). Candidate pairs reusing either query base term are excluded. Direct comparisons bypass candidate retrieval. A bridge can support retrieval even if the exact pair has no direct relation. If neither exists the search returns no result with an explanation. Candidate ordering is still biased toward early postings and hubs; the first bridge may consume the entire budget. The extraction cap and retrieval cap are separate. Neither guarantees exhaustive coverage or latency bounds.
-- Pattern solver now rejects missing literals, verifies edge thresholds throughout, handles loops/disconnected components, deduplicates solutions, preserves reused neighbor nodes in automatically extracted motifs, and signals budget/result-limit truncation. This is injective, non-induced, directed label matching, not a proof of semantic analogy. The work cap counts search steps, not every inner verification operation.
-- Custom relation materialization supports 1–8 builtin steps with incoming/outgoing/both directions and union, deduplicates endpoints by maximum bottleneck path weight, computes actual reverse overlap and respects the minimum-weight threshold. Exceeding pair/work budgets aborts rather than silently returning partial statistics. Custom relation nesting and overlays are not implemented in relation-profile mode. These are graph compositions, not discovered rules or proof of semantic transitivity. Relation-profile labels describe overlap rather than claiming converse isomorphism. The existing relation-level cosine remains a coarse descriptive statistic.
-- Legacy concept analogy uses exact seeds by default, rejects unknown filters, respects candidate minimum weight and sorts ties deterministically. Its shared-feature ranking remains heuristic and is not a structural correspondence engine.
+See [docs/STRUCTURAL_NOTES.md](docs/STRUCTURAL_NOTES.md) for detailed algorithmic boundaries, evaluation notes, and planned benchmark gates.
 
-## Validation and stage gates
+## License
 
-Executed 25 checks, including brute-force oracle equality on small connected, disconnected and multi-label patterns; self-loops; missing anchors; sense ambiguity; exact incidence correspondence; direction-sensitive negatives; an adversarial same-histogram/different-neighbor-grouping example; custom relation union/direction/three-hop composition; and the original collision plus repeated searches on the supplied real index. The three new rankings differ, but this is only query-sensitivity, NOT semantic accuracy. All three real query neighborhoods were truncated; all three searches reached the candidate budget. No claim of generalization, optimal performance, semantic invariance or novelty is warranted. The index reader assumes a well-formed trusted index; adversarial binary-index safety was not audited. The full original source tree outside the touched local analogy path has not undergone a comprehensive audit.
-
-Next milestone: freeze a held-out manually labeled benchmark with structurally matched positives, same-label hard negatives, same-degree/co-incidence adversaries, sense-confusable cases, no-edge pairs, and inversion/paraphrase cases. Evaluate candidate recall separately from ranking quality, compare with direct-signature and role-count-only baselines, and report coverage, abstention, tie rate, precision@k, MRR, latency and peak RSS. Suggested provisional advancement gate: 100% exact oracle agreement on generated small-graph tests, zero silent sense merges, 100% reproducibility for the same index/options, and a held-out improvement over both retrieval/ranking baselines (bootstrap confidence interval above zero), with candidate recall and resource limits declared in advance. Use independent train/dev/test splits by underlying concept families before tuning weights. These are proposed acceptance criteria, not achieved results. Validate inversions/paraphrases separately only after the structural baseline succeeds. Automated operator discovery is gated on all preceding empirical stages.
+[MIT](LICENSE)
