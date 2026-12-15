@@ -53,6 +53,11 @@ cmake --install build --prefix ~/.local
 
 > Make sure `~/.local/bin` is on your `PATH` if you use `--prefix ~/.local`.
 
+Optional CMake build flags:
+- `-DCNET_ENABLE_REMOTE=OFF` — build without `libcurl` (offline local-index CLI only).
+- `-DCNET_STATIC_DEPS=ON` — prefer static `zlib`/`simdjson` and `-static-libgcc -static-libstdc++` for more portable binaries.
+- `-DBUILD_TESTING=OFF` — skip building `cnet-local-test`.
+
 ## Installing the ConceptNet Index
 
 ### Option A: Download and install in the standard user location (Recommended)

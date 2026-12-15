@@ -29,3 +29,10 @@ jobs:
           ./build/cnet --version
           ./build/cnet --help > /dev/null
           ./build/cnet analogy --help > /dev/null
+          ./build/cnet --local graph --help > /dev/null
+
+      - name: Verify offline/no-remote build
+        run: |
+          cmake -S . -B build-noremote -DCMAKE_BUILD_TYPE=Release -DCNET_ENABLE_REMOTE=OFF -DBUILD_TESTING=OFF
+          cmake --build build-noremote -j"$(nproc)"
+          ./build-noremote/cnet --version

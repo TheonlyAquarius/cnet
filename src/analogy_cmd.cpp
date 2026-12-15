@@ -342,99 +342,383 @@ int run_relation_analogy(const IndexDB& db, const AnalogyOptions& opts, std::ost
     return static_cast<int>(ExitCode::Ok);
 }
 
-int run_pair_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette&) {
+int run_pair_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette& pal) {
     using namespace structure;
-    using Pair = std::pair<uint32_t,uint32_t>;
-    auto resolve = [&](const std::string& raw)->std::optional<Pair> {
-        auto sep=raw.find(':');
-        if(sep==std::string::npos || sep==0 || sep+1==raw.size() || raw.find(':',sep+1)!=std::string::npos){std::cerr<<"expected A:B\n";return {};}
-        auto one=[&](std::string_view x)->std::optional<uint32_t>{
-            auto uri=normalize_concept(x,gcfg.lang);
-            auto ids=db.find_nodes_matching(uri,opts.include_senses);
-            if(ids.size()==1)return ids.front();
-            std::cerr<<"unresolved or ambiguous endpoint "<<uri<<"; choose exact URI from:";
-            for(auto id:db.find_nodes_matching(uri,true))std::cerr<<" "<<db.node_uri(id);
-            std::cerr<<"\n";return {};
+    using Pair = std::pair<uint32_t, uint32_t>;
+    auto resolve = [&](const std::string& raw) -> std::optional<Pair> {
+        auto sep = raw.find(':');
+        if (sep == std::string::npos || sep == 0 || sep + 1 == raw.size() || raw.find(':', sep + 1) != std::string::npos) {
+            std::cerr << "cnet analogy: expected A:B pair\n";
+            return {};
+        }
+        auto one = [&](std::string_view x) -> std::optional<uint32_t> {
+            auto uri = normalize_concept(x, gcfg.lang);
+            auto ids = db.find_nodes_matching(uri, opts.include_senses);
+            if (ids.size() == 1) return ids.front();
+            std::cerr << "unresolved or ambiguous endpoint " << uri << "; choose exact URI from:";
+            for (auto id : db.find_nodes_matching(uri, true)) std::cerr << " " << db.node_uri(id);
+            std::cerr << "\n";
+            return {};
         };
-        auto a=one(std::string_view(raw).substr(0,sep)),b=one(std::string_view(raw).substr(sep+1));
-        if(!a||!b||*a==*b){if(a&&b)std::cerr<<"pair endpoints must be distinct\n";return {};}
-        return Pair{*a,*b};
+        auto a = one(std::string_view(raw).substr(0, sep));
+        auto b = one(std::string_view(raw).substr(sep + 1));
+        if (!a || !b || *a == *b) {
+            if (a && b) std::cerr << "cnet analogy: pair endpoints must be distinct\n";
+            return {};
+        }
+        return Pair{*a, *b};
     };
-    if(opts.edge_cap<1||opts.edge_cap>1024||opts.candidate_budget<1||opts.candidate_budget>1000000||!std::isfinite(opts.min_weight))return static_cast<int>(ExitCode::Usage);
+
+    if (opts.edge_cap < 1 || opts.edge_cap > 1024 || opts.candidate_budget < 1 || opts.candidate_budget > 1000000 || !std::isfinite(opts.min_weight)) {
+        return static_cast<int>(ExitCode::Usage);
+    }
+
     std::vector<uint16_t> allowed;
-    if(!opts.rel_filter.empty())for(auto raw:split_sv(opts.rel_filter,',')){auto id=db.find_rel(trim(raw));if(!id){std::cerr<<"unknown relation filter: "<<raw<<"\n";return static_cast<int>(ExitCode::Usage);}allowed.push_back(*id);}
-    auto seed=resolve(opts.target);if(!seed)return static_cast<int>(ExitCode::NoResult);
-    auto [a,b]=*seed;
-    auto profile=[&](Pair p,bool explain=false){return extract(db,p.first,p.second,opts.min_weight,opts.edge_cap,allowed,explain);};
-    auto q=profile(*seed,true);
-    auto str=[&](std::string_view x){out<<'"'<<json_escape(x)<<'"';};
-    auto pair_json=[&](Pair p){out<<'[';str(db.node_uri(p.first));out<<',';str(db.node_uri(p.second));out<<']';};
-    auto emit_features=[&](const Features& f){out<<'[';bool first=true;for(const auto& [k,v]:f){if(!first)out<<',';first=false;out<<"{\"key\":";str(k);out<<",\"count\":"<<v.count<<",\"witnesses\":[";for(size_t i=0;i<v.witnesses.size();++i){if(i)out<<',';str(v.witnesses[i]);}out<<"]}";}out<<']';};
-    auto emit_profile=[&](const Profile& p){out<<"{\"truncated\":"<<(p.truncated?"true":"false")<<",\"direct\":";emit_features(p.direct);out<<",\"roles\":";emit_features(p.roles);out<<",\"bridges\":";emit_features(p.bridges);out<<",\"lexical\":";emit_features(p.lexical);out<<",\"neighbor_shapes\":";emit_features(p.shapes);out<<'}';};
-    auto emit_score=[&](const Comparison& c){out<<"\"score\":"<<c.score<<",\"direct\":"<<c.direct<<",\"roles\":"<<c.roles<<",\"bridges\":"<<c.bridges<<",\"lexical\":"<<c.lexical<<",\"shapes\":"<<c.shapes<<",\"rooted_incidence_isomorphic\":"<<(c.exact_decidable?(c.exact_star?"true":"false"):"null")<<",\"role_evidence\":"<<(c.evidence?"true":"false");};
-    out<<std::fixed<<std::setprecision(6);
-    if(!opts.compare_pair.empty()){
-        auto target=resolve(opts.compare_pair);if(!target)return static_cast<int>(ExitCode::NoResult);
-        auto p=profile(*target,true);auto c=compare(q,p);
-        // Comparison is intentionally JSON, regardless of table default, to retain evidence.
-        out<<"{\"method\":\"rooted_motif_baseline_v1\",\"pair\":";pair_json(*seed);out<<",\"candidate\":";pair_json(*target);out<<',';emit_score(c);out<<",\"query_profile\":";emit_profile(q);out<<",\"candidate_profile\":";emit_profile(p);out<<",\"correspondence\":[";
-        if(c.exact_star){bool first=true;auto mapping=[&](uint32_t x,uint32_t y){if(!first)out<<',';first=false;out<<'[';str(db.node_uri(x));out<<',';str(db.node_uri(y));out<<']';};mapping(a,target->first);mapping(b,target->second);for(const auto& [k,ids]:q.groups){const auto& other=p.groups.at(k);for(size_t i=0;i<ids.size();++i)mapping(ids[i],other[i]);}}
-        out<<"]}\n";
+    if (!opts.rel_filter.empty()) {
+        for (auto raw : split_sv(opts.rel_filter, ',')) {
+            auto id = db.find_rel(trim(raw));
+            if (!id) {
+                std::cerr << "unknown relation filter: " << raw << "\n";
+                return static_cast<int>(ExitCode::Usage);
+            }
+            allowed.push_back(*id);
+        }
+    }
+
+    auto seed = resolve(opts.target);
+    if (!seed) return static_cast<int>(ExitCode::NoResult);
+    auto [a, b] = *seed;
+    RelIdfMap rel_idf = build_rel_idf(db);
+
+    auto profile = [&](Pair p, bool explain = false) {
+        return extract(db, p.first, p.second, opts.min_weight, opts.edge_cap, allowed, explain);
+    };
+    auto q = profile(*seed, true);
+
+    auto str = [&](std::string_view x) { out << '"' << json_escape(x) << '"'; };
+    auto pair_json = [&](Pair p) { out << '['; str(db.node_uri(p.first)); out << ','; str(db.node_uri(p.second)); out << ']'; };
+    auto emit_features = [&](const Features& f) {
+        out << '[';
+        bool first = true;
+        for (const auto& [k, v] : f) {
+            if (!first) out << ',';
+            first = false;
+            out << "{\"key\":"; str(k);
+            out << ",\"count\":" << v.count << ",\"witnesses\":[";
+            for (size_t i = 0; i < v.witnesses.size(); ++i) {
+                if (i) out << ',';
+                str(v.witnesses[i]);
+            }
+            out << "]}";
+        }
+        out << ']';
+    };
+    auto emit_profile = [&](const Profile& p) {
+        out << "{\"truncated\":" << (p.truncated ? "true" : "false")
+            << ",\"direct\":"; emit_features(p.direct);
+        out << ",\"roles\":"; emit_features(p.roles);
+        out << ",\"bridges\":"; emit_features(p.bridges);
+        out << ",\"lexical\":"; emit_features(p.lexical);
+        out << ",\"neighbor_shapes\":"; emit_features(p.shapes);
+        out << '}';
+    };
+    auto emit_score = [&](const Comparison& c) {
+        out << "\"score\":" << c.score
+            << ",\"direct\":" << c.direct
+            << ",\"roles\":" << c.roles
+            << ",\"bridges\":" << c.bridges
+            << ",\"lexical\":" << c.lexical
+            << ",\"shapes\":" << c.shapes
+            << ",\"rooted_incidence_isomorphic\":" << (c.exact_decidable ? (c.exact_star ? "true" : "false") : "null")
+            << ",\"role_evidence\":" << (c.evidence ? "true" : "false");
+    };
+
+    out << std::fixed << std::setprecision(6);
+
+    if (!opts.compare_pair.empty()) {
+        auto target = resolve(opts.compare_pair);
+        if (!target) return static_cast<int>(ExitCode::NoResult);
+        auto p = profile(*target, true);
+        auto c = compare(q, p, &rel_idf);
+        if (opts.format == OutputFormat::Json) {
+            out << "{\"method\":\"rooted_motif_baseline_v1\",\"pair\":"; pair_json(*seed);
+            out << ",\"candidate\":"; pair_json(*target);
+            out << ','; emit_score(c);
+            out << ",\"query_profile\":"; emit_profile(q);
+            out << ",\"candidate_profile\":"; emit_profile(p);
+            out << ",\"correspondence\":[";
+            if (c.exact_star) {
+                bool first = true;
+                auto mapping = [&](uint32_t x, uint32_t y) {
+                    if (!first) out << ',';
+                    first = false;
+                    out << '['; str(db.node_uri(x)); out << ','; str(db.node_uri(y)); out << ']';
+                };
+                mapping(a, target->first);
+                mapping(b, target->second);
+                for (const auto& [k, ids] : q.groups) {
+                    const auto& other = p.groups.at(k);
+                    for (size_t i = 0; i < ids.size(); ++i) mapping(ids[i], other[i]);
+                }
+            }
+            out << "]}\n";
+        } else if (opts.format == OutputFormat::Tsv) {
+            out << "pair_a\tpair_b\tcand_x\tcand_y\tscore\tdirect\troles\tbridges\tlexical\tshapes\texact_star\ttruncated\n";
+            out << db.node_uri(a) << '\t' << db.node_uri(b) << '\t'
+                << db.node_uri(target->first) << '\t' << db.node_uri(target->second) << '\t'
+                << c.score << '\t' << c.direct << '\t' << c.roles << '\t' << c.bridges << '\t'
+                << c.lexical << '\t' << c.shapes << '\t'
+                << (c.exact_decidable ? (c.exact_star ? "true" : "false") : "null") << '\t'
+                << ((q.truncated || p.truncated) ? 1 : 0) << '\n';
+        } else {
+            out << pal.bold_cyan << "Pair comparison: "
+                << concept_label(db.node_uri(a)) << " : " << concept_label(db.node_uri(b))
+                << "  vs  "
+                << concept_label(db.node_uri(target->first)) << " : " << concept_label(db.node_uri(target->second))
+                << pal.reset << "\n\n";
+            out << std::fixed << std::setprecision(4)
+                << "  score      : " << c.score << "\n"
+                << "  direct     : " << c.direct << "\n"
+                << "  roles      : " << c.roles << "\n"
+                << "  bridges    : " << c.bridges << "\n"
+                << "  shapes     : " << c.shapes << "\n"
+                << "  lexical    : " << c.lexical << "\n"
+                << "  exact_star : " << (c.exact_decidable ? (c.exact_star ? "true" : "false") : "unknown (truncated)") << "\n";
+        }
         return static_cast<int>(ExitCode::Ok);
     }
-    struct Anchor{uint16_t rid;bool out;};std::vector<Anchor> anchors;
-    auto parse_anchor=[&](const std::string& k)->std::optional<Anchor>{auto rid=db.find_rel(k.substr(1));if(!rid)return {};return Anchor{*rid,k[0]=='>'};};
-    for(const auto& [k,v]:q.direct)if(auto a=parse_anchor(k))anchors.push_back(*a);
-    std::vector<std::pair<Anchor,Anchor>> bridges;
-    for(const auto& [k,v]:q.bridges){auto sep=k.find('|');auto l=parse_anchor(k.substr(0,sep)),r=parse_anchor(k.substr(sep+1));if(l&&r)bridges.emplace_back(*l,*r);}
-    if(anchors.empty()&&bridges.empty()){std::cerr<<"no direct or shared-neighbor anchor for retrieval; use --compare to evaluate arbitrary pairs\n";return static_cast<int>(ExitCode::NoResult);}
-    auto frequency=[&](Anchor x){return db.rel_edges(x.rid).size();};
-    std::sort(anchors.begin(),anchors.end(),[&](auto x,auto y){return std::tuple(frequency(x),x.rid,x.out)<std::tuple(frequency(y),y.rid,y.out);});
-    std::sort(bridges.begin(),bridges.end(),[&](auto x,auto y){auto key=[&](auto z){return std::tuple(std::min(frequency(z.first),frequency(z.second)),std::max(frequency(z.first),frequency(z.second)),z.first.rid,z.second.rid,z.first.out,z.second.out);};return key(x)<key(y);});
-    struct Row{Pair p;Comparison c;bool truncated;};std::vector<Row> rows;
-    std::unordered_set<uint64_t> seen; bool budget_hit=false,work_hit=false;size_t scanned=0;
-    const size_t work_budget=std::max<size_t>(1000000,static_cast<size_t>(opts.candidate_budget)*100);
-    auto stopped=[&](){return budget_hit||work_hit||was_interrupted();};
-    auto work=[&](){if(scanned>=work_budget){work_hit=true;return false;}++scanned;return !stopped();};
-    auto eligible=[&](float weight){return std::isfinite(weight)&&weight>=opts.min_weight;};
-    auto consider=[&](Pair p){
-        if(p.first==p.second||p==*seed)return;
-        if(concept_lang(db.node_uri(p.first))!=concept_lang(db.node_uri(a))||concept_lang(db.node_uri(p.second))!=concept_lang(db.node_uri(b)))return;
-        // Cross-pair baseline: avoid lexical copies or reuse of either query endpoint.
-        for(auto x:{p.first,p.second})for(auto y:{a,b})if(concept_base_uri(db.node_uri(x))==concept_base_uri(db.node_uri(y)))return;
-        if(!seen.insert(pack_pair(p.first,p.second)).second)return;
-        if(rows.size()>=static_cast<size_t>(opts.candidate_budget)){budget_hit=true;return;}
-        auto candidate=profile(p);rows.push_back({p,compare(q,candidate),candidate.truncated});
+
+    struct Anchor { uint16_t rid; bool out; };
+    std::vector<Anchor> anchors;
+    auto parse_anchor = [&](const std::string& k) -> std::optional<Anchor> {
+        auto rid = db.find_rel(k.substr(1));
+        if (!rid) return {};
+        return Anchor{*rid, k[0] == '>'};
     };
-    // A bridge is A--z--B, with both directions and labels preserved. Scan the rarer leg first.
-    for(auto [left,right]:bridges){
-        bool swap=frequency(right)<frequency(left);Anchor first=swap?right:left,second=swap?left:right;
-        for(const auto& e:db.rel_edges(first.rid)){
-            if(!work())break;if(!eligible(e.weight))continue;
-            auto x=first.out?e.src:e.dst,z=first.out?e.dst:e.src;
-            for(const auto& f:second.out?db.in_edges(z):db.out_edges(z)){
-                if(!work())break;if(f.rel_id!=second.rid||!eligible(f.weight)||f.target==z||x==z)continue;
-                consider(swap?Pair{f.target,x}:Pair{x,f.target});if(stopped())break;
-            }if(stopped())break;
-        }if(stopped())break;
+    for (const auto& [k, v] : q.direct) {
+        if (auto anc = parse_anchor(k)) anchors.push_back(*anc);
     }
-    for(auto anchor:anchors){if(stopped())break;for(const auto& e:db.rel_edges(anchor.rid)){
-        if(!work())break;if(!eligible(e.weight))continue;
-        consider(anchor.out?Pair{e.src,e.dst}:Pair{e.dst,e.src});if(stopped())break;
-    }}
-    if(was_interrupted())return static_cast<int>(ExitCode::Interrupted);
-    size_t evaluated=rows.size();
-    std::sort(rows.begin(),rows.end(),[](const Row& x,const Row& y){if(x.c.score!=y.c.score)return x.c.score>y.c.score;if(x.c.lexical!=y.c.lexical)return x.c.lexical>y.c.lexical;return x.p<y.p;});
-    if(opts.limit>0&&rows.size()>static_cast<size_t>(opts.limit))rows.resize(opts.limit);
-    if(opts.format==OutputFormat::Json){
-        out<<"{\"method\":\"rooted_motif_baseline_v1\",\"retrieval\":\"bridge_then_direct_bounded\",\"pair\":";pair_json(*seed);out<<",\"candidate_budget\":"<<opts.candidate_budget<<",\"evaluated\":"<<evaluated<<",\"scanned\":"<<scanned<<",\"budget_hit\":"<<(budget_hit?"true":"false")<<",\"work_budget\":"<<work_budget<<",\"work_budget_hit\":"<<(work_hit?"true":"false")<<",\"edge_cap\":"<<opts.edge_cap<<",\"query_profile\":";emit_profile(q);out<<",\"analogies\":[";
-        for(size_t i=0;i<rows.size();++i){if(i)out<<',';const auto& r=rows[i];out<<"{\"x\":";str(db.node_uri(r.p.first));out<<",\"y\":";str(db.node_uri(r.p.second));out<<',';emit_score(r.c);out<<",\"truncated\":"<<(r.truncated?"true":"false")<<'}';}out<<"]}\n";
-    }else{
-        out<<"# Rooted motif baseline; candidates="<<evaluated<<" budget_hit="<<budget_hit<<" work_budget_hit="<<work_hit<<" query_truncated="<<q.truncated<<" (not semantic equivalence)\n";
-        out<<"x\ty\tscore\tdirect\troles\tbridges\tlexical\tshapes\ttruncated\n";
-        for(const auto& r:rows)out<<db.node_uri(r.p.first)<<'\t'<<db.node_uri(r.p.second)<<'\t'<<r.c.score<<'\t'<<r.c.direct<<'\t'<<r.c.roles<<'\t'<<r.c.bridges<<'\t'<<r.c.lexical<<'\t'<<r.c.shapes<<'\t'<<r.truncated<<'\n';
+    std::vector<std::pair<Anchor, Anchor>> bridges;
+    for (const auto& [k, v] : q.bridges) {
+        auto sep = k.find('|');
+        auto l = parse_anchor(k.substr(0, sep));
+        auto r = parse_anchor(k.substr(sep + 1));
+        if (l && r) bridges.emplace_back(*l, *r);
     }
-    return rows.empty()?static_cast<int>(ExitCode::NoResult):static_cast<int>(ExitCode::Ok);
+    if (anchors.empty() && bridges.empty()) {
+        std::cerr << "no direct or shared-neighbor anchor for retrieval; use --compare to evaluate arbitrary pairs\n";
+        return static_cast<int>(ExitCode::NoResult);
+    }
+
+    auto frequency = [&](Anchor x) { return db.rel_edges(x.rid).size(); };
+    std::sort(anchors.begin(), anchors.end(), [&](auto x, auto y) {
+        return std::tuple(frequency(x), x.rid, x.out) < std::tuple(frequency(y), y.rid, y.out);
+    });
+    std::sort(bridges.begin(), bridges.end(), [&](auto x, auto y) {
+        auto key = [&](auto z) {
+            return std::tuple(
+                std::min(frequency(z.first), frequency(z.second)),
+                std::max(frequency(z.first), frequency(z.second)),
+                z.first.rid, z.second.rid, z.first.out, z.second.out
+            );
+        };
+        return key(x) < key(y);
+    });
+
+    struct Row { Pair p; Comparison c; bool truncated; };
+    std::vector<Row> rows;
+    rows.reserve(std::min<size_t>(opts.candidate_budget, 16384));
+    std::unordered_set<uint64_t> seen;
+    std::unordered_map<uint32_t, size_t> per_x_count;
+    bool budget_hit = false, work_hit = false;
+    size_t scanned = 0;
+    const size_t total_budget = static_cast<size_t>(opts.candidate_budget);
+    const size_t work_budget = std::max<size_t>(1000000, total_budget * 100);
+    const size_t max_per_x = std::max<size_t>(4, std::min<size_t>(12, total_budget / 100));
+    const size_t max_per_hub = std::max<size_t>(8, std::min<size_t>(32, total_budget / 50));
+    const size_t max_hub_scan = 256;
+    std::string_view a_lang = concept_lang(db.node_uri(a));
+    std::string_view b_lang = concept_lang(db.node_uri(b));
+    std::string_view a_base = concept_base_uri(db.node_uri(a));
+    std::string_view b_base = concept_base_uri(db.node_uri(b));
+
+    auto stopped = [&]() { return budget_hit || work_hit || was_interrupted(); };
+    auto work = [&]() {
+        if (scanned >= work_budget) { work_hit = true; return false; }
+        ++scanned;
+        return !stopped();
+    };
+    auto eligible = [&](float weight) { return std::isfinite(weight) && weight >= opts.min_weight; };
+    auto consider = [&](Pair p, bool enforce_x_cap) -> bool {
+        if (p.first == p.second || p == *seed) return false;
+        std::string_view u1 = db.node_uri(p.first);
+        std::string_view u2 = db.node_uri(p.second);
+        if (concept_lang(u1) != a_lang || concept_lang(u2) != b_lang) return false;
+        // Cross-pair baseline: avoid lexical copies or reuse of either query endpoint.
+        std::string_view b1 = concept_base_uri(u1);
+        std::string_view b2 = concept_base_uri(u2);
+        if (b1 == a_base || b1 == b_base || b2 == a_base || b2 == b_base) return false;
+        if (enforce_x_cap && per_x_count[p.first] >= max_per_x) return false;
+        if (!seen.insert(pack_pair(p.first, p.second)).second) return false;
+        if (rows.size() >= total_budget) { budget_hit = true; return false; }
+        ++per_x_count[p.first];
+        auto candidate = profile(p);
+        rows.push_back({p, compare(q, candidate, &rel_idf), candidate.truncated});
+        if (rows.size() >= total_budget) budget_hit = true;
+        return true;
+    };
+
+    // Split budget between direct anchors (prioritized when present) and bridge motifs
+    size_t anchor_budget = anchors.empty() ? 0 : (bridges.empty() ? total_budget : (total_budget * 6) / 10);
+    if (!anchors.empty()) {
+        for (size_t ai = 0; ai < anchors.size() && !stopped(); ++ai) {
+            size_t rem_anchors = anchors.size() - ai;
+            size_t used_so_far = rows.size();
+            if (used_so_far >= anchor_budget) break;
+            size_t quota = std::max<size_t>(1, (anchor_budget - used_so_far + rem_anchors - 1) / rem_anchors);
+            size_t added = 0;
+            const auto& anchor = anchors[ai];
+            for (const auto& e : db.rel_edges(anchor.rid)) {
+                if (!work()) break;
+                if (e.weight < opts.min_weight) break;
+                if (!eligible(e.weight)) continue;
+                Pair cand = anchor.out ? Pair{e.src, e.dst} : Pair{e.dst, e.src};
+                if (consider(cand, true)) {
+                    if (++added >= quota) break;
+                }
+                if (stopped()) break;
+            }
+        }
+    }
+
+    // Bridge retrieval: A--z--B with per-bridge, per-hub, and per-source diversity caps
+    if (!bridges.empty() && !stopped()) {
+        for (size_t bi = 0; bi < bridges.size() && !stopped(); ++bi) {
+            if (rows.size() >= total_budget) { budget_hit = true; break; }
+            size_t rem_bridges = bridges.size() - bi;
+            size_t quota = std::max<size_t>(1, (total_budget - rows.size() + rem_bridges - 1) / rem_bridges);
+            size_t added = 0;
+            auto [left, right] = bridges[bi];
+            bool swap = frequency(right) < frequency(left);
+            Anchor first = swap ? right : left;
+            Anchor second = swap ? left : right;
+            std::unordered_map<uint32_t, size_t> per_hub_count;
+            for (const auto& e : db.rel_edges(first.rid)) {
+                if (!work()) break;
+                if (e.weight < opts.min_weight) break;
+                if (!eligible(e.weight)) continue;
+                uint32_t x = first.out ? e.src : e.dst;
+                uint32_t z = first.out ? e.dst : e.src;
+                if (x == z) continue;
+                size_t& hub_added = per_hub_count[z];
+                if (hub_added >= max_per_hub) continue;
+                size_t hub_scanned = 0;
+                for (const auto& f : second.out ? db.in_edges(z) : db.out_edges(z)) {
+                    if (!work()) break;
+                    if (f.weight < opts.min_weight) break;
+                    if (++hub_scanned > max_hub_scan) break;
+                    if (f.rel_id != second.rid || !eligible(f.weight) || f.target == z) continue;
+                    Pair cand = swap ? Pair{f.target, x} : Pair{x, f.target};
+                    if (consider(cand, true)) {
+                        ++hub_added;
+                        if (++added >= quota || hub_added >= max_per_hub) break;
+                    }
+                    if (stopped()) break;
+                }
+                if (added >= quota || stopped()) break;
+            }
+        }
+    }
+
+    // If budget still remains after capped passes, top up from anchors (without x-cap)
+    if (!anchors.empty() && !stopped() && rows.size() < total_budget) {
+        for (const auto& anchor : anchors) {
+            if (stopped()) break;
+            for (const auto& e : db.rel_edges(anchor.rid)) {
+                if (!work()) break;
+                if (e.weight < opts.min_weight) break;
+                if (!eligible(e.weight)) continue;
+                consider(anchor.out ? Pair{e.src, e.dst} : Pair{e.dst, e.src}, false);
+                if (stopped()) break;
+            }
+        }
+    }
+
+    if (was_interrupted()) return static_cast<int>(ExitCode::Interrupted);
+    size_t evaluated = rows.size();
+    std::sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) {
+        if (x.c.score != y.c.score) return x.c.score > y.c.score;
+        if (x.c.lexical != y.c.lexical) return x.c.lexical > y.c.lexical;
+        return x.p < y.p;
+    });
+    if (opts.limit > 0 && rows.size() > static_cast<size_t>(opts.limit)) rows.resize(opts.limit);
+
+    if (opts.format == OutputFormat::Json) {
+        out << "{\"method\":\"rooted_motif_baseline_v1\",\"retrieval\":\"direct_then_bridge_bounded\",\"pair\":"; pair_json(*seed);
+        out << ",\"candidate_budget\":" << opts.candidate_budget
+            << ",\"evaluated\":" << evaluated
+            << ",\"scanned\":" << scanned
+            << ",\"budget_hit\":" << (budget_hit ? "true" : "false")
+            << ",\"work_budget\":" << work_budget
+            << ",\"work_budget_hit\":" << (work_hit ? "true" : "false")
+            << ",\"edge_cap\":" << opts.edge_cap
+            << ",\"query_profile\":"; emit_profile(q);
+        out << ",\"analogies\":[";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i) out << ',';
+            const auto& r = rows[i];
+            out << "{\"x\":"; str(db.node_uri(r.p.first));
+            out << ",\"y\":"; str(db.node_uri(r.p.second));
+            out << ','; emit_score(r.c);
+            out << ",\"truncated\":" << (r.truncated ? "true" : "false") << '}';
+        }
+        out << "]}\n";
+    } else if (opts.format == OutputFormat::Tsv) {
+        if (!gcfg.quiet) {
+            std::cerr << "[analogy] candidates=" << evaluated
+                      << " budget_hit=" << budget_hit
+                      << " work_budget_hit=" << work_hit
+                      << " query_truncated=" << q.truncated << "\n";
+        }
+        out << "x\ty\tscore\tdirect\troles\tbridges\tlexical\tshapes\ttruncated\n";
+        for (const auto& r : rows) {
+            out << db.node_uri(r.p.first) << '\t' << db.node_uri(r.p.second) << '\t'
+                << r.c.score << '\t' << r.c.direct << '\t' << r.c.roles << '\t'
+                << r.c.bridges << '\t' << r.c.lexical << '\t' << r.c.shapes << '\t'
+                << r.truncated << '\n';
+        }
+    } else {
+        if (!gcfg.quiet) {
+            std::cerr << "[analogy] rooted motif baseline; candidates=" << evaluated
+                      << " budget_hit=" << budget_hit
+                      << " work_budget_hit=" << work_hit
+                      << " query_truncated=" << q.truncated << "\n";
+        }
+        out << pal.bold_cyan << "Analogous pairs to: "
+            << concept_label(db.node_uri(a)) << " : " << concept_label(db.node_uri(b))
+            << pal.reset << "\n\n";
+        out << std::left << std::setw(38) << "PAIR"
+            << std::right << std::setw(8) << "SCORE"
+            << std::setw(8) << "DIRECT"
+            << std::setw(8) << "ROLES"
+            << std::setw(9) << "BRIDGES"
+            << std::setw(8) << "SHAPES"
+            << std::setw(7) << "TRUNC" << "\n";
+        out << std::string(86, '-') << "\n";
+        for (const auto& r : rows) {
+            std::string pair_lbl = concept_label(db.node_uri(r.p.first)) + " : " + concept_label(db.node_uri(r.p.second));
+            if (pair_lbl.size() > 36) pair_lbl = pair_lbl.substr(0, 35) + "~";
+            out << std::left << std::setw(38) << pair_lbl
+                << std::right << std::fixed << std::setprecision(3)
+                << std::setw(8) << r.c.score
+                << std::setw(8) << r.c.direct
+                << std::setw(8) << r.c.roles
+                << std::setw(9) << r.c.bridges
+                << std::setw(8) << r.c.shapes
+                << std::setw(7) << (r.truncated ? "yes" : "no") << "\n";
+        }
+    }
+    return rows.empty() ? static_cast<int>(ExitCode::NoResult) : static_cast<int>(ExitCode::Ok);
 }
 
 int run_concept_analogy(const IndexDB& db, const GlobalConfig& gcfg, const AnalogyOptions& opts, std::ostream& out, const ColorPalette& pal) {
@@ -921,6 +1205,7 @@ int run_analogy_command(const GlobalConfig& gcfg, AnalogyOptions& opts, const In
             break;
     }
     out->flush();
+    if (!*out) return static_cast<int>(ExitCode::Ok);
     return rc;
 }
 

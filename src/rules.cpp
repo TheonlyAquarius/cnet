@@ -43,10 +43,15 @@ bool parse_rel_expr(std::string_view expr, std::vector<RelChain>& out_chains, st
         std::string alt = trim(alt_sv);
         if (alt.empty()) continue;
         RelChain chain;
-        for (auto step_sv : split_sv(alt, '>')) {
+        // Split on '>' unless preceded by '-' (so '->Rel' direction prefix stays intact)
+        size_t start = 0;
+        for (size_t i = 0; i <= alt.size(); ++i) {
+            bool is_sep = (i == alt.size()) || (alt[i] == '>' && !(i > 0 && alt[i - 1] == '-'));
+            if (!is_sep) continue;
             RelStep st;
-            if (!parse_step(step_sv, st, err_out)) return false;
+            if (!parse_step(std::string_view(alt).substr(start, i - start), st, err_out)) return false;
             chain.steps.push_back(std::move(st));
+            start = i + 1;
         }
         if (!chain.steps.empty()) {
             out_chains.push_back(std::move(chain));

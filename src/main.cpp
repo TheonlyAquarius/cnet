@@ -156,22 +156,47 @@ bool parse_float(std::string_view s, float& out) {
     return true;
 }
 
+struct SplitOpt {
+    std::string_view flag;
+    std::optional<std::string_view> inline_val;
+};
+
+SplitOpt split_long_opt(std::string_view arg) {
+    if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-') {
+        if (size_t eq = arg.find('='); eq != std::string_view::npos) {
+            return {arg.substr(0, eq), arg.substr(eq + 1)};
+        }
+    }
+    return {arg, std::nullopt};
+}
+
 bool consume_global_opt(int& i, int argc, char** argv, GlobalConfig& gcfg) {
-    std::string_view arg = argv[i];
-    auto need_val = [&](std::string_view flag) -> const char* {
+    auto [flag, inline_val] = split_long_opt(argv[i]);
+    auto need_val = [&]() -> const char* {
+        if (inline_val) return inline_val->data();
         if (i + 1 >= argc) {
             std::cerr << "cnet: option '" << flag << "' requires an argument\n";
             std::exit(static_cast<int>(ExitCode::Usage));
         }
         return argv[++i];
     };
-    if (arg == "--db") { gcfg.db_path = need_val(arg); return true; }
-    if (arg == "--lang") { gcfg.lang = to_lower(need_val(arg)); return true; }
-    if (arg == "--remote") { gcfg.force_remote = true; gcfg.force_local = false; return true; }
-    if (arg == "--local") { gcfg.force_local = true; gcfg.force_remote = false; return true; }
-    if (arg == "--no-color") { gcfg.color_mode = -1; return true; }
-    if (arg == "--color") { gcfg.color_mode = 1; return true; }
-    if (arg == "-q" || arg == "--quiet") { gcfg.quiet = true; return true; }
+    auto need_val_str = [&]() -> std::string {
+        if (inline_val) return std::string(*inline_val);
+        return std::string(need_val());
+    };
+    auto reject_val = [&]() {
+        if (inline_val) {
+            std::cerr << "cnet: option '" << flag << "' does not take an argument\n";
+            std::exit(static_cast<int>(ExitCode::Usage));
+        }
+    };
+    if (flag == "--db") { gcfg.db_path = need_val_str(); return true; }
+    if (flag == "--lang") { gcfg.lang = to_lower(need_val_str()); return true; }
+    if (flag == "--remote") { reject_val(); gcfg.force_remote = true; gcfg.force_local = false; return true; }
+    if (flag == "--local") { reject_val(); gcfg.force_local = true; gcfg.force_remote = false; return true; }
+    if (flag == "--no-color") { reject_val(); gcfg.color_mode = -1; return true; }
+    if (flag == "--color") { reject_val(); gcfg.color_mode = 1; return true; }
+    if (flag == "-q" || flag == "--quiet") { reject_val(); gcfg.quiet = true; return true; }
     return false;
 }
 
@@ -236,9 +261,19 @@ int main(int argc, char** argv) {
 
     // Extract leading global options & first non-option token to decide subcommand
     std::string cmd;
+    bool after_dashdash = false;
     int idx = 1;
     for (; idx < argc; ++idx) {
         std::string_view arg = argv[idx];
+        if (after_dashdash) {
+            rest.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--") {
+            after_dashdash = true;
+            rest.emplace_back(arg);
+            continue;
+        }
         if (arg == "-h" || arg == "--help") {
             if (cmd.empty()) {
                 print_top_help(std::cout);
@@ -290,12 +325,19 @@ int main(int argc, char** argv) {
     for (auto& s : rest) sub_argv.push_back(s.data());
     int sub_argc = static_cast<int>(sub_argv.size());
 
-    auto need_val = [&](int& i, std::string_view flag) -> std::string {
+    auto need_val = [&](int& i, std::string_view flag, std::optional<std::string_view> inline_val) -> std::string {
+        if (inline_val) return std::string(*inline_val);
         if (i + 1 >= sub_argc) {
             std::cerr << "cnet " << cmd << ": option '" << flag << "' requires an argument\n";
             std::exit(static_cast<int>(ExitCode::Usage));
         }
         return std::string(sub_argv[++i]);
+    };
+    auto reject_val = [&](std::string_view flag, std::optional<std::string_view> inline_val) {
+        if (inline_val) {
+            std::cerr << "cnet " << cmd << ": option '" << flag << "' does not take an argument\n";
+            std::exit(static_cast<int>(ExitCode::Usage));
+        }
     };
 
     if (cmd == "index") {
@@ -303,22 +345,27 @@ int main(int argc, char** argv) {
         iopts.langs = gcfg.lang;
         iopts.quiet = gcfg.quiet;
         for (int i = 1; i < sub_argc; ++i) {
-            std::string_view a = sub_argv[i];
-            if (a == "-h" || a == "--help") { print_index_help(std::cout); return 0; }
-            if (a == "-o" || a == "--output") { iopts.output_path = need_val(i, a); continue; }
-            if (a == "--lang") { iopts.langs = need_val(i, a); continue; }
+            std::string_view raw = sub_argv[i];
+            if (raw == "--") {
+                if (i + 1 < sub_argc) iopts.input_path = std::string(sub_argv[i + 1]);
+                break;
+            }
+            auto [a, val] = split_long_opt(raw);
+            if (a == "-h" || a == "--help") { reject_val(a, val); print_index_help(std::cout); return 0; }
+            if (a == "-o" || a == "--output") { iopts.output_path = need_val(i, a, val); continue; }
+            if (a == "--lang") { iopts.langs = need_val(i, a, val); continue; }
             if (a == "-w" || a == "--min-weight") {
-                if (!parse_float(need_val(i, a), iopts.min_weight)) {
+                if (!parse_float(need_val(i, a, val), iopts.min_weight)) {
                     std::cerr << "cnet index: invalid --min-weight\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
-            if (!a.empty() && a[0] == '-' && a != "-") {
-                std::cerr << "cnet index: unknown option '" << a << "'\n";
+            if (!raw.empty() && raw[0] == '-' && raw != "-") {
+                std::cerr << "cnet index: unknown option '" << raw << "'\n";
                 return static_cast<int>(ExitCode::Usage);
             }
-            iopts.input_path = std::string(a);
+            iopts.input_path = std::string(raw);
         }
         return run_index_command(iopts);
     }
@@ -346,21 +393,37 @@ int main(int argc, char** argv) {
     if (cmd == "info") {
         std::vector<std::string> args;
         for (int i = 1; i < sub_argc; ++i) {
-            std::string_view a = sub_argv[i];
-            if (a == "-h" || a == "--help") { print_info_help(std::cout); return 0; }
-            args.emplace_back(a);
+            std::string_view raw = sub_argv[i];
+            if (raw == "--") {
+                for (int j = i + 1; j < sub_argc; ++j) args.emplace_back(sub_argv[j]);
+                break;
+            }
+            auto [a, val] = split_long_opt(raw);
+            if (a == "-h" || a == "--help") { reject_val(a, val); print_info_help(std::cout); return 0; }
+            if (!raw.empty() && raw[0] == '-') {
+                std::cerr << "cnet info: unknown option '" << raw << "'\n";
+                return static_cast<int>(ExitCode::Usage);
+            }
+            args.emplace_back(raw);
         }
-        return run_info_command(gcfg, args, db.get());
+        int rc = run_info_command(gcfg, args, db.get());
+        if (!std::cout) return static_cast<int>(ExitCode::Ok);
+        return rc;
     }
 
     if (cmd == "graph") {
         GraphOptions gopts;
         bool depth_explicit = false;
         for (int i = 1; i < sub_argc; ++i) {
-            std::string_view a = sub_argv[i];
-            if (a == "-h" || a == "--help") { print_graph_help(std::cout); return 0; }
+            std::string_view raw = sub_argv[i];
+            if (raw == "--") {
+                for (int j = i + 1; j < sub_argc; ++j) gopts.seeds.emplace_back(sub_argv[j]);
+                break;
+            }
+            auto [a, val] = split_long_opt(raw);
+            if (a == "-h" || a == "--help") { reject_val(a, val); print_graph_help(std::cout); return 0; }
             if (a == "-d" || a == "--depth") {
-                if (!parse_int(need_val(i, a), gopts.depth) || gopts.depth < 0) {
+                if (!parse_int(need_val(i, a, val), gopts.depth) || gopts.depth < 0) {
                     std::cerr << "cnet graph: invalid --depth\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
@@ -368,14 +431,14 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (a == "-l" || a == "--limit") {
-                if (!parse_int(need_val(i, a), gopts.limit) || gopts.limit < 0) {
+                if (!parse_int(need_val(i, a, val), gopts.limit) || gopts.limit < 0) {
                     std::cerr << "cnet graph: invalid --limit\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
             if (a == "-w" || a == "--min-weight") {
-                if (!parse_float(need_val(i, a), gopts.min_weight)) {
+                if (!parse_float(need_val(i, a, val), gopts.min_weight)) {
                     std::cerr << "cnet graph: invalid --min-weight\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
@@ -383,7 +446,7 @@ int main(int argc, char** argv) {
             }
             if (a == "-r" || a == "--rel") {
                 std::string err;
-                if (!gopts.rules.parse_rel_spec(need_val(i, a), &err)) {
+                if (!gopts.rules.parse_rel_spec(need_val(i, a, val), &err)) {
                     std::cerr << "cnet graph: " << err << "\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
@@ -392,7 +455,7 @@ int main(int argc, char** argv) {
             if (a == "-p" || a == "--path") {
                 std::string err;
                 int pdepth = gopts.depth;
-                if (!gopts.rules.parse_path_spec(need_val(i, a), &pdepth, &err)) {
+                if (!gopts.rules.parse_path_spec(need_val(i, a, val), &pdepth, &err)) {
                     std::cerr << "cnet graph: " << err << "\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
@@ -401,7 +464,7 @@ int main(int argc, char** argv) {
             }
             if (a == "-D" || a == "--define") {
                 std::string err;
-                if (!gopts.rules.parse_define(need_val(i, a), &err)) {
+                if (!gopts.rules.parse_define(need_val(i, a, val), &err)) {
                     std::cerr << "cnet graph: " << err << "\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
@@ -409,7 +472,7 @@ int main(int argc, char** argv) {
             }
             if (a == "--rules") {
                 std::string err;
-                if (!gopts.rules.load_rules_file(need_val(i, a), gcfg.lang, &err)) {
+                if (!gopts.rules.load_rules_file(need_val(i, a, val), gcfg.lang, &err)) {
                     std::cerr << "cnet graph: " << err << "\n";
                     return static_cast<int>(ExitCode::Runtime);
                 }
@@ -417,15 +480,15 @@ int main(int argc, char** argv) {
             }
             if (a == "--edges") {
                 std::string err;
-                if (!gopts.rules.load_edges_file(need_val(i, a), gcfg.lang, &err)) {
+                if (!gopts.rules.load_edges_file(need_val(i, a, val), gcfg.lang, &err)) {
                     std::cerr << "cnet graph: " << err << "\n";
                     return static_cast<int>(ExitCode::Runtime);
                 }
                 continue;
             }
-            if (a == "--custom-only") { gopts.custom_only = true; continue; }
+            if (a == "--custom-only") { reject_val(a, val); gopts.custom_only = true; continue; }
             if (a == "--dir") {
-                std::string d = to_lower(need_val(i, a));
+                std::string d = to_lower(need_val(i, a, val));
                 if (d == "both") gopts.dir = Direction::Both;
                 else if (d == "out") gopts.dir = Direction::Out;
                 else if (d == "in") gopts.dir = Direction::In;
@@ -435,11 +498,11 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            if (a == "--exact") { gopts.include_senses = false; continue; }
-            if (a == "--no-pos") { gopts.include_pos_labels = false; continue; }
-            if (a == "-W" || a == "--weights") { gopts.show_weights = true; continue; }
+            if (a == "--exact") { reject_val(a, val); gopts.include_senses = false; continue; }
+            if (a == "--no-pos") { reject_val(a, val); gopts.include_pos_labels = false; continue; }
+            if (a == "-W" || a == "--weights") { reject_val(a, val); gopts.show_weights = true; continue; }
             if (a == "-f" || a == "--format") {
-                auto fmt = parse_format(need_val(i, a));
+                auto fmt = parse_format(need_val(i, a, val));
                 if (!fmt) {
                     std::cerr << "cnet graph: invalid --format (use tree, json, jsonl, dot, mermaid, tsv)\n";
                     return static_cast<int>(ExitCode::Usage);
@@ -447,16 +510,12 @@ int main(int argc, char** argv) {
                 gopts.format = *fmt;
                 continue;
             }
-            if (a == "-o" || a == "--output") { gopts.output_path = need_val(i, a); continue; }
-            if (a == "--") {
-                for (int j = i + 1; j < sub_argc; ++j) gopts.seeds.emplace_back(sub_argv[j]);
-                break;
-            }
-            if (!a.empty() && a[0] == '-' && a != "-") {
-                std::cerr << "cnet graph: unknown option '" << a << "'\n";
+            if (a == "-o" || a == "--output") { gopts.output_path = need_val(i, a, val); continue; }
+            if (!raw.empty() && raw[0] == '-' && raw != "-") {
+                std::cerr << "cnet graph: unknown option '" << raw << "'\n";
                 return static_cast<int>(ExitCode::Usage);
             }
-            gopts.seeds.emplace_back(a);
+            gopts.seeds.emplace_back(raw);
         }
         return run_graph_command(gcfg, gopts, db.get());
     }
@@ -464,35 +523,40 @@ int main(int argc, char** argv) {
     if (cmd == "rel") {
         RelOptions ropts;
         for (int i = 1; i < sub_argc; ++i) {
-            std::string_view a = sub_argv[i];
-            if (a == "-h" || a == "--help") { print_rel_help(std::cout); return 0; }
-            if (a == "--list") { ropts.list_all = true; continue; }
+            std::string_view raw = sub_argv[i];
+            if (raw == "--") {
+                for (int j = i + 1; j < sub_argc; ++j) ropts.rels.emplace_back(sub_argv[j]);
+                break;
+            }
+            auto [a, val] = split_long_opt(raw);
+            if (a == "-h" || a == "--help") { reject_val(a, val); print_rel_help(std::cout); return 0; }
+            if (a == "--list") { reject_val(a, val); ropts.list_all = true; continue; }
             if (a == "-D" || a == "--define") {
                 std::string err;
-                if (!ropts.rules.parse_define(need_val(i, a), &err)) {
+                if (!ropts.rules.parse_define(need_val(i, a, val), &err)) {
                     std::cerr << "cnet rel: " << err << "\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
-            if (a == "-m" || a == "--match") { ropts.match_substr = need_val(i, a); continue; }
+            if (a == "-m" || a == "--match") { ropts.match_substr = need_val(i, a, val); continue; }
             if (a == "-l" || a == "--limit") {
-                if (!parse_int(need_val(i, a), ropts.limit) || ropts.limit < 0) {
+                if (!parse_int(need_val(i, a, val), ropts.limit) || ropts.limit < 0) {
                     std::cerr << "cnet rel: invalid --limit\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
             if (a == "-w" || a == "--min-weight") {
-                if (!parse_float(need_val(i, a), ropts.min_weight)) {
+                if (!parse_float(need_val(i, a, val), ropts.min_weight)) {
                     std::cerr << "cnet rel: invalid --min-weight\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
-            if (a == "-W" || a == "--weights") { ropts.show_weights = true; continue; }
+            if (a == "-W" || a == "--weights") { reject_val(a, val); ropts.show_weights = true; continue; }
             if (a == "-f" || a == "--format") {
-                auto fmt = parse_format(need_val(i, a));
+                auto fmt = parse_format(need_val(i, a, val));
                 if (!fmt) {
                     std::cerr << "cnet rel: invalid --format\n";
                     return static_cast<int>(ExitCode::Usage);
@@ -500,12 +564,12 @@ int main(int argc, char** argv) {
                 ropts.format = *fmt;
                 continue;
             }
-            if (a == "-o" || a == "--output") { ropts.output_path = need_val(i, a); continue; }
-            if (!a.empty() && a[0] == '-') {
-                std::cerr << "cnet rel: unknown option '" << a << "'\n";
+            if (a == "-o" || a == "--output") { ropts.output_path = need_val(i, a, val); continue; }
+            if (!raw.empty() && raw[0] == '-') {
+                std::cerr << "cnet rel: unknown option '" << raw << "'\n";
                 return static_cast<int>(ExitCode::Usage);
             }
-            ropts.rels.emplace_back(a);
+            ropts.rels.emplace_back(raw);
         }
         return run_rel_command(gcfg, ropts, db.get());
     }
@@ -513,46 +577,55 @@ int main(int argc, char** argv) {
     if (cmd == "analogy" || cmd == "isomorph") {
         AnalogyOptions aopts;
         for (int i = 1; i < sub_argc; ++i) {
-            std::string_view a = sub_argv[i];
-            if (a == "-h" || a == "--help") { print_analogy_help(std::cout); return 0; }
-            if (a == "--relations") { aopts.mode = AnalogyMode::Relations; continue; }
-            if (a == "--pair") { aopts.mode = AnalogyMode::Pair; continue; }
-            if (a == "--concept") { aopts.mode = AnalogyMode::Concept; continue; }
-            if (a == "--subgraph") { aopts.mode = AnalogyMode::Subgraph; continue; }
-            if (a == "-P" || a == "--pattern") { aopts.pattern = need_val(i, a); aopts.mode = AnalogyMode::Subgraph; continue; }
+            std::string_view raw = sub_argv[i];
+            if (raw == "--") {
+                if (i + 1 < sub_argc) aopts.target = std::string(sub_argv[i + 1]);
+                break;
+            }
+            auto [a, val] = split_long_opt(raw);
+            if (a == "-h" || a == "--help") { reject_val(a, val); print_analogy_help(std::cout); return 0; }
+            if (a == "--relations") { reject_val(a, val); aopts.mode = AnalogyMode::Relations; continue; }
+            if (a == "--pair") { reject_val(a, val); aopts.mode = AnalogyMode::Pair; continue; }
+            if (a == "--concept") { reject_val(a, val); aopts.mode = AnalogyMode::Concept; continue; }
+            if (a == "--subgraph") { reject_val(a, val); aopts.mode = AnalogyMode::Subgraph; continue; }
+            if (a == "-P" || a == "--pattern") { aopts.pattern = need_val(i, a, val); aopts.mode = AnalogyMode::Subgraph; continue; }
             if (a == "-D" || a == "--define") {
                 std::string err;
-                if (!aopts.rules.parse_define(need_val(i, a), &err)) {
+                if (!aopts.rules.parse_define(need_val(i, a, val), &err)) {
                     std::cerr << "cnet analogy: " << err << "\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
-            if (a == "-r" || a == "--rel") { aopts.rel_filter = need_val(i, a); continue; }
+            if (a == "-r" || a == "--rel") { aopts.rel_filter = need_val(i, a, val); continue; }
             if (a == "-l" || a == "--limit") {
-                if (!parse_int(need_val(i, a), aopts.limit) || aopts.limit < 0) {
+                if (!parse_int(need_val(i, a, val), aopts.limit) || aopts.limit < 0) {
                     std::cerr << "cnet analogy: invalid --limit\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
             if (a == "-w" || a == "--min-weight") {
-                if (!parse_float(need_val(i, a), aopts.min_weight)) {
+                if (!parse_float(need_val(i, a, val), aopts.min_weight)) {
                     std::cerr << "cnet analogy: invalid --min-weight\n";
                     return static_cast<int>(ExitCode::Usage);
                 }
                 continue;
             }
-            if (a == "--exact") { aopts.include_senses = false; continue; }
-            if (a == "--include-senses") { aopts.include_senses = true; continue; }
-            if (a == "--compare") { aopts.compare_pair = need_val(i, a); aopts.mode = AnalogyMode::Pair; continue; }
+            if (a == "--exact") { reject_val(a, val); aopts.include_senses = false; continue; }
+            if (a == "--include-senses") { reject_val(a, val); aopts.include_senses = true; continue; }
+            if (a == "--compare") { aopts.compare_pair = need_val(i, a, val); aopts.mode = AnalogyMode::Pair; continue; }
             if (a == "--candidate-budget" || a == "--edge-cap") {
-                int& n = a == "--candidate-budget" ? aopts.candidate_budget : aopts.edge_cap;
-                if (!parse_int(need_val(i, a), n) || n < 1 || n > (a == "--edge-cap" ? 1024 : 1000000)) return static_cast<int>(ExitCode::Usage);
+                int max_v = (a == "--edge-cap") ? 1024 : 1000000;
+                int& n = (a == "--candidate-budget") ? aopts.candidate_budget : aopts.edge_cap;
+                if (!parse_int(need_val(i, a, val), n) || n < 1 || n > max_v) {
+                    std::cerr << "cnet analogy: invalid " << a << " (expected 1.." << max_v << ")\n";
+                    return static_cast<int>(ExitCode::Usage);
+                }
                 continue;
             }
             if (a == "-f" || a == "--format") {
-                auto fmt = parse_format(need_val(i, a));
+                auto fmt = parse_format(need_val(i, a, val));
                 if (!fmt) {
                     std::cerr << "cnet analogy: invalid --format\n";
                     return static_cast<int>(ExitCode::Usage);
@@ -560,12 +633,12 @@ int main(int argc, char** argv) {
                 aopts.format = *fmt;
                 continue;
             }
-            if (a == "-o" || a == "--output") { aopts.output_path = need_val(i, a); continue; }
-            if (!a.empty() && a[0] == '-') {
-                std::cerr << "cnet analogy: unknown option '" << a << "'\n";
+            if (a == "-o" || a == "--output") { aopts.output_path = need_val(i, a, val); continue; }
+            if (!raw.empty() && raw[0] == '-') {
+                std::cerr << "cnet analogy: unknown option '" << raw << "'\n";
                 return static_cast<int>(ExitCode::Usage);
             }
-            aopts.target = std::string(a);
+            aopts.target = std::string(raw);
         }
         return run_analogy_command(gcfg, aopts, db.get());
     }

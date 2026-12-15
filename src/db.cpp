@@ -58,22 +58,46 @@ bool IndexDB::open(const std::string& path, std::string* err_out) {
         return false;
     }
 
-    // Validate offsets fit in file
+    // Validate offsets fit in file without integer overflow
     auto check_range = [&](uint64_t off, uint64_t len) -> bool {
         return off <= sz && len <= sz - off;
     };
+    auto check_array = [&](uint64_t off, uint64_t count, size_t elem_size) -> bool {
+        if (off > sz) return false;
+        if (elem_size == 0) return true;
+        return count <= (sz - off) / elem_size;
+    };
     bool valid = true;
+    valid = valid && hdr->num_nodes <= UINT32_MAX && hdr->num_rels <= UINT16_MAX;
     valid = valid && check_range(hdr->off_lang_spec, hdr->lang_spec_bytes);
-    valid = valid && check_range(hdr->off_rel_table, hdr->num_rels * sizeof(RelEntry));
-    valid = valid && check_range(hdr->off_node_str_off, (hdr->num_nodes + 1) * sizeof(uint64_t));
+    valid = valid && check_array(hdr->off_rel_table, hdr->num_rels, sizeof(RelEntry));
+    valid = valid && check_array(hdr->off_node_str_off, hdr->num_nodes + 1, sizeof(uint64_t));
     valid = valid && check_range(hdr->off_strings, hdr->string_bytes);
-    valid = valid && check_range(hdr->off_node_masks, hdr->num_nodes * sizeof(NodeMasks));
-    valid = valid && check_range(hdr->off_out_offsets, (hdr->num_nodes + 1) * sizeof(uint64_t));
-    valid = valid && check_range(hdr->off_out_edges, hdr->num_edges * sizeof(CsrEdge));
-    valid = valid && check_range(hdr->off_in_offsets, (hdr->num_nodes + 1) * sizeof(uint64_t));
-    valid = valid && check_range(hdr->off_in_edges, hdr->num_edges * sizeof(CsrEdge));
-    valid = valid && check_range(hdr->off_rel_offsets, (hdr->num_rels + 1) * sizeof(uint64_t));
-    valid = valid && check_range(hdr->off_rel_edges, hdr->num_edges * sizeof(RelCsrEdge));
+    valid = valid && check_array(hdr->off_node_masks, hdr->num_nodes, sizeof(NodeMasks));
+    valid = valid && check_array(hdr->off_out_offsets, hdr->num_nodes + 1, sizeof(uint64_t));
+    valid = valid && check_array(hdr->off_out_edges, hdr->num_edges, sizeof(CsrEdge));
+    valid = valid && check_array(hdr->off_in_offsets, hdr->num_nodes + 1, sizeof(uint64_t));
+    valid = valid && check_array(hdr->off_in_edges, hdr->num_edges, sizeof(CsrEdge));
+    valid = valid && check_array(hdr->off_rel_offsets, hdr->num_rels + 1, sizeof(uint64_t));
+    valid = valid && check_array(hdr->off_rel_edges, hdr->num_edges, sizeof(RelCsrEdge));
+
+    auto check_offsets = [](const uint64_t* arr, uint64_t count, uint64_t max_val) -> bool {
+        if (arr[0] > max_val) return false;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (arr[i] > arr[i + 1] || arr[i + 1] > max_val) return false;
+        }
+        return true;
+    };
+
+    const auto* node_str_off = valid ? reinterpret_cast<const uint64_t*>(bytes + hdr->off_node_str_off) : nullptr;
+    const auto* out_offsets = valid ? reinterpret_cast<const uint64_t*>(bytes + hdr->off_out_offsets) : nullptr;
+    const auto* in_offsets = valid ? reinterpret_cast<const uint64_t*>(bytes + hdr->off_in_offsets) : nullptr;
+    const auto* rel_offsets = valid ? reinterpret_cast<const uint64_t*>(bytes + hdr->off_rel_offsets) : nullptr;
+
+    valid = valid && check_offsets(node_str_off, hdr->num_nodes, hdr->string_bytes);
+    valid = valid && check_offsets(out_offsets, hdr->num_nodes, hdr->num_edges);
+    valid = valid && check_offsets(in_offsets, hdr->num_nodes, hdr->num_edges);
+    valid = valid && check_offsets(rel_offsets, hdr->num_rels, hdr->num_edges);
 
     if (!valid) {
         munmap(mapped, sz);
@@ -89,14 +113,14 @@ bool IndexDB::open(const std::string& path, std::string* err_out) {
     hdr_ = hdr;
 
     rel_table_ = reinterpret_cast<const RelEntry*>(bytes + hdr->off_rel_table);
-    node_str_off_ = reinterpret_cast<const uint64_t*>(bytes + hdr->off_node_str_off);
+    node_str_off_ = node_str_off;
     strings_ = reinterpret_cast<const char*>(bytes + hdr->off_strings);
     node_masks_ = reinterpret_cast<const NodeMasks*>(bytes + hdr->off_node_masks);
-    out_offsets_ = reinterpret_cast<const uint64_t*>(bytes + hdr->off_out_offsets);
+    out_offsets_ = out_offsets;
     out_edges_ = reinterpret_cast<const CsrEdge*>(bytes + hdr->off_out_edges);
-    in_offsets_ = reinterpret_cast<const uint64_t*>(bytes + hdr->off_in_offsets);
+    in_offsets_ = in_offsets;
     in_edges_ = reinterpret_cast<const CsrEdge*>(bytes + hdr->off_in_edges);
-    rel_offsets_ = reinterpret_cast<const uint64_t*>(bytes + hdr->off_rel_offsets);
+    rel_offsets_ = rel_offsets;
     rel_edges_ = reinterpret_cast<const RelCsrEdge*>(bytes + hdr->off_rel_edges);
     return true;
 }
@@ -104,7 +128,8 @@ bool IndexDB::open(const std::string& path, std::string* err_out) {
 std::string_view IndexDB::lang_spec() const {
     if (!hdr_ || hdr_->lang_spec_bytes == 0) return {};
     const char* p = reinterpret_cast<const char*>(base_ + hdr_->off_lang_spec);
-    return std::string_view(p);
+    size_t len = ::strnlen(p, static_cast<size_t>(hdr_->lang_spec_bytes));
+    return std::string_view(p, len);
 }
 
 std::string_view IndexDB::node_uri(uint32_t id) const {
@@ -185,7 +210,7 @@ std::optional<uint16_t> IndexDB::find_rel(std::string_view name) const {
     std::string norm = normalize_relation_name(name);
     std::string low = to_lower(norm);
     for (uint64_t i = 0; i < hdr_->num_rels; ++i) {
-        if (to_lower(rel_table_[i].name) == low) {
+        if (to_lower(rel_name(static_cast<uint16_t>(i))) == low) {
             return static_cast<uint16_t>(i);
         }
     }
@@ -193,7 +218,8 @@ std::optional<uint16_t> IndexDB::find_rel(std::string_view name) const {
 }
 
 std::string_view IndexDB::rel_name(uint16_t rel_id) const {
-    return std::string_view(rel_table_[rel_id].name);
+    const char* p = rel_table_[rel_id].name;
+    return std::string_view(p, ::strnlen(p, sizeof(RelEntry::name)));
 }
 
 const RelEntry& IndexDB::rel_info(uint16_t rel_id) const {

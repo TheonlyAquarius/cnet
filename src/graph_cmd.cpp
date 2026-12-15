@@ -545,15 +545,23 @@ int run_graph_command(const GlobalConfig& gcfg, GraphOptions& opts, const IndexD
         }
     }
 
+    struct QueueItem {
+        std::string uri;
+        int depth = 0;
+        std::string parent_uri;
+        std::string parent_rel;
+        bool parent_outgoing = true;
+    };
+
     GraphResult result;
     std::unordered_set<std::string> visited;
-    std::deque<std::pair<std::string, int>> queue;
+    std::deque<QueueItem> queue;
 
     for (const auto& s : raw_seeds) {
         std::string uri = normalize_concept(s, gcfg.lang);
         result.roots.push_back(uri);
         if (visited.insert(uri).second) {
-            queue.emplace_back(uri, 0);
+            queue.push_back(QueueItem{uri, 0, {}, {}, true});
         }
     }
 
@@ -563,8 +571,10 @@ int run_graph_command(const GlobalConfig& gcfg, GraphOptions& opts, const IndexD
     while (!queue.empty()) {
         if (was_interrupted()) return static_cast<int>(ExitCode::Interrupted);
 
-        auto [cur_uri, depth] = std::move(queue.front());
+        QueueItem item = std::move(queue.front());
         queue.pop_front();
+        const std::string& cur_uri = item.uri;
+        int depth = item.depth;
         if (depth >= opts.depth) continue;
 
         int hop = depth + 1;
@@ -604,6 +614,15 @@ int run_graph_command(const GlobalConfig& gcfg, GraphOptions& opts, const IndexD
             }
         }
 
+        // Suppress immediate inverse of the parent edge so hop-2+ slots aren't wasted echoing back
+        if (depth > 0 && !item.parent_uri.empty()) {
+            std::string_view pbase = opts.include_senses ? concept_base_uri(item.parent_uri) : std::string_view(item.parent_uri);
+            cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const CandidateEdge& c) {
+                std::string_view nbase = opts.include_senses ? concept_base_uri(c.next_uri) : std::string_view(c.next_uri);
+                return nbase == pbase && c.rel == item.parent_rel && c.outgoing != item.parent_outgoing;
+            }), cands.end());
+        }
+
         deduplicate_and_limit(cands, opts.limit, opts.include_senses);
 
         for (const auto& c : cands) {
@@ -623,7 +642,7 @@ int run_graph_command(const GlobalConfig& gcfg, GraphOptions& opts, const IndexD
             if (!is_cycle) {
                 visited.insert(c.next_uri);
                 if (hop < opts.depth) {
-                    queue.emplace_back(c.next_uri, hop);
+                    queue.push_back(QueueItem{c.next_uri, hop, cur_uri, c.rel, c.outgoing});
                 }
             }
         }
